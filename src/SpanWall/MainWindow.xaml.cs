@@ -785,34 +785,11 @@ public partial class MainWindow : Window
             SaveSettings();
 
             bool hasVideo = paths.Any(WallpaperItem.IsVideoPath);
-            List<string> staticBackdropPaths = await Task.Run(() => ResolveStaticImagePathsForRender(paths), ct);
-
-            var req = new RenderRequest(
-                _monitors,
-                staticBackdropPaths,
-                _settings.LayoutMode,
-                _settings.FitMode,
-                _settings.SolidBackgroundHex,
-                _settings.BezelGapMm,
-                _settings.GlobalHorizontalOffset,
-                _settings.GlobalVerticalOffset,
-                _settings.Zoom,
-                _settings.MonitorVerticalOffsetsMm,
-                _settingsService.CacheDirectory);
-
-            IReadOnlyDictionary<string, string> renderedFiles = await _renderService.RenderWallpapersAsync(req, ct);
-            if (ct.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (renderedFiles.Count > 0)
-            {
-                _applier.ApplyPerMonitorWallpapers(renderedFiles);
-            }
 
             if (hasVideo)
             {
+                // Avoid calling IDesktopWallpaper.SetWallpaper right before video playback:
+                // Windows Explorer's wallpaper fade animation recreates/raises WorkerW over the video layer.
                 LayoutMode effective = ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, paths[0], _monitors.Count);
                 _videoHostService.ApplyVideoLayout(
                     _monitors,
@@ -825,6 +802,31 @@ public partial class MainWindow : Window
             else
             {
                 _videoHostService.StopAndClose();
+
+                List<string> staticBackdropPaths = await Task.Run(() => ResolveStaticImagePathsForRender(paths), ct);
+                var req = new RenderRequest(
+                    _monitors,
+                    staticBackdropPaths,
+                    _settings.LayoutMode,
+                    _settings.FitMode,
+                    _settings.SolidBackgroundHex,
+                    _settings.BezelGapMm,
+                    _settings.GlobalHorizontalOffset,
+                    _settings.GlobalVerticalOffset,
+                    _settings.Zoom,
+                    _settings.MonitorVerticalOffsetsMm,
+                    _settingsService.CacheDirectory);
+
+                IReadOnlyDictionary<string, string> renderedFiles = await _renderService.RenderWallpapersAsync(req, ct);
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (renderedFiles.Count > 0)
+                {
+                    _applier.ApplyPerMonitorWallpapers(renderedFiles);
+                }
             }
 
             MarkActiveAndPreviewTiles();
