@@ -67,7 +67,8 @@ public sealed class SettingsService
                 loaded.ExcludedPaths = new HashSet<string>(loaded.ExcludedPaths, StringComparer.OrdinalIgnoreCase);
                 loaded.MonitorVerticalOffsetsMm = new Dictionary<string, double>(
                     loaded.MonitorVerticalOffsetsMm, StringComparer.OrdinalIgnoreCase);
-                loaded.Zoom = Math.Clamp(loaded.Zoom, 1.0, 2.0);
+                loaded.Zoom = Math.Clamp(loaded.Zoom, 0.5, 2.0);
+                loaded.VideoVolume = Math.Clamp(loaded.VideoVolume, 0.0, 1.0);
                 loaded.BezelGapMm = Math.Clamp(loaded.BezelGapMm, 0.0, 120.0);
                 loaded.GlobalHorizontalOffset = Math.Clamp(loaded.GlobalHorizontalOffset, -0.5, 0.5);
                 loaded.GlobalVerticalOffset = Math.Clamp(loaded.GlobalVerticalOffset, -0.5, 0.5);

@@ -23,6 +23,39 @@ public sealed class ImageRenderService
 {
     private long _revision;
 
+    public static LayoutMode ResolveEffectiveLayoutMode(LayoutMode configuredMode, string? primaryMediaPath, int monitorCount)
+    {
+        if (configuredMode != LayoutMode.AutoSmart)
+        {
+            return configuredMode;
+        }
+
+        if (monitorCount <= 1 || string.IsNullOrWhiteSpace(primaryMediaPath) || !File.Exists(primaryMediaPath))
+        {
+            return LayoutMode.PerMonitorIndependent;
+        }
+
+        if (!WallpaperItem.IsVideoPath(primaryMediaPath))
+        {
+            try
+            {
+                ImageInfo? info = Image.Identify(primaryMediaPath);
+                if (info is not null && info.Height > 0)
+                {
+                    double aspect = (double)info.Width / info.Height;
+                    // Panoramic images (21:9, 32:9, etc.) automatically span across screens;
+                    // standard 16:9 / 4:3 / portrait images display per-monitor without zooming in.
+                    return aspect >= 2.15 ? LayoutMode.SmartPhysicalSpan : LayoutMode.PerMonitorIndependent;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return LayoutMode.PerMonitorIndependent;
+    }
+
     public async Task<IReadOnlyDictionary<string, string>> RenderWallpapersAsync(
         RenderRequest request,
         CancellationToken cancellationToken = default)
@@ -56,14 +89,18 @@ public sealed class ImageRenderService
         return await Task.Run(() =>
         {
             var result = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            LayoutMode effectiveLayout = ResolveEffectiveLayoutMode(
+                request.LayoutMode,
+                request.SourceImagePaths[0],
+                request.Monitors.Count);
 
-            if (request.LayoutMode is LayoutMode.PerMonitorIndependent or LayoutMode.MirrorDuplicate)
+            if (effectiveLayout is LayoutMode.PerMonitorIndependent or LayoutMode.MirrorDuplicate)
             {
                 for (int i = 0; i < request.Monitors.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     MonitorInfo m = request.Monitors[i];
-                    string srcPath = request.LayoutMode == LayoutMode.MirrorDuplicate
+                    string srcPath = effectiveLayout == LayoutMode.MirrorDuplicate
                         ? request.SourceImagePaths[0]
                         : request.SourceImagePaths[i % request.SourceImagePaths.Count];
                     if (!File.Exists(srcPath)) continue;
@@ -85,11 +122,11 @@ public sealed class ImageRenderService
             using Image<Rgba32> spanSource = LoadOriented(primaryPath);
             VirtualLayout layout = SpanGeometryEngine.ComputeVirtualLayout(
                 request.Monitors,
-                request.LayoutMode,
+                effectiveLayout,
                 request.BezelGapMm,
                 request.MonitorVerticalOffsetsMm);
 
-            using Image<Rgba32>? sharedBlurBackdrop = request.FitMode == FitMode.FitBlurBackdrop
+            using Image<Rgba32>? sharedBlurBackdrop = (request.FitMode == FitMode.FitBlurBackdrop || request.Zoom < 0.999)
                 ? CreateSpanBlurredBackdrop(spanSource, layout.TotalCanvas)
                 : null;
 
@@ -119,14 +156,18 @@ public sealed class ImageRenderService
         CancellationToken cancellationToken)
     {
         var outputMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        LayoutMode effectiveLayout = ResolveEffectiveLayoutMode(
+            request.LayoutMode,
+            request.SourceImagePaths[0],
+            request.Monitors.Count);
 
-        if (request.LayoutMode is LayoutMode.PerMonitorIndependent or LayoutMode.MirrorDuplicate)
+        if (effectiveLayout is LayoutMode.PerMonitorIndependent or LayoutMode.MirrorDuplicate)
         {
             for (int i = 0; i < request.Monitors.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 MonitorInfo m = request.Monitors[i];
-                string srcPath = request.LayoutMode == LayoutMode.MirrorDuplicate
+                string srcPath = effectiveLayout == LayoutMode.MirrorDuplicate
                     ? request.SourceImagePaths[0]
                     : request.SourceImagePaths[i % request.SourceImagePaths.Count];
 
@@ -157,11 +198,11 @@ public sealed class ImageRenderService
         using Image<Rgba32> source = LoadOriented(primarySource);
         VirtualLayout layout = SpanGeometryEngine.ComputeVirtualLayout(
             request.Monitors,
-            request.LayoutMode,
+            effectiveLayout,
             request.BezelGapMm,
             request.MonitorVerticalOffsetsMm);
 
-        using Image<Rgba32>? sharedBlurBackdrop = request.FitMode == FitMode.FitBlurBackdrop
+        using Image<Rgba32>? sharedBlurBackdrop = (request.FitMode == FitMode.FitBlurBackdrop || request.Zoom < 0.999)
             ? CreateSpanBlurredBackdrop(source, layout.TotalCanvas)
             : null;
 
@@ -196,7 +237,7 @@ public sealed class ImageRenderService
         RenderRequest request)
     {
         var singleCanvas = new RectF(0, 0, targetWidth, targetHeight);
-        using Image<Rgba32>? blur = request.FitMode == FitMode.FitBlurBackdrop
+        using Image<Rgba32>? blur = (request.FitMode == FitMode.FitBlurBackdrop || request.Zoom < 0.999)
             ? CreateSpanBlurredBackdrop(source, singleCanvas)
             : null;
 
@@ -219,7 +260,7 @@ public sealed class ImageRenderService
         RenderRequest request,
         Image<Rgba32>? sharedBlurBackdrop)
     {
-        if (request.FitMode == FitMode.FillCrop)
+        if (request.FitMode == FitMode.FillCrop && request.Zoom >= 0.999)
         {
             RectF crop = SpanGeometryEngine.ComputeCoverSourceRect(
                 source.Width,
@@ -237,7 +278,7 @@ public sealed class ImageRenderService
         }
 
         Image<Rgba32> canvas;
-        if (request.FitMode == FitMode.FitBlurBackdrop && sharedBlurBackdrop is not null)
+        if ((request.FitMode == FitMode.FitBlurBackdrop || request.Zoom < 0.999) && sharedBlurBackdrop is not null)
         {
             double relX = (monitorCanvas.X - totalCanvas.X) / totalCanvas.Width;
             double relY = (monitorCanvas.Y - totalCanvas.Y) / totalCanvas.Height;
@@ -259,7 +300,7 @@ public sealed class ImageRenderService
         }
         else
         {
-            Rgba32 bg = ParseHexColorOrObsidian(request.SolidBackgroundHex);
+            Rgba32 bg = ParseHexColorOrDefault(request.SolidBackgroundHex);
             canvas = new Image<Rgba32>(targetWidth, targetHeight, bg);
         }
 
@@ -268,6 +309,15 @@ public sealed class ImageRenderService
             source.Height,
             totalCanvas.Width,
             totalCanvas.Height);
+
+        if (request.FitMode == FitMode.FillCrop && request.Zoom < 0.999)
+        {
+            // Smooth interpolation between full cover (1.0) and aspect-fit (<1.0) when user zooms out.
+            double t = Math.Clamp((request.Zoom - 0.5) / 0.5, 0.0, 1.0);
+            double w = fitPlacement.Width + (totalCanvas.Width - fitPlacement.Width) * t;
+            double h = fitPlacement.Height + (totalCanvas.Height - fitPlacement.Height) * t;
+            fitPlacement = new RectF((totalCanvas.Width - w) * 0.5, (totalCanvas.Height - h) * 0.5, w, h);
+        }
 
         double interLeft = Math.Max(monitorCanvas.X, fitPlacement.X);
         double interTop = Math.Max(monitorCanvas.Y, fitPlacement.Y);
@@ -314,7 +364,7 @@ public sealed class ImageRenderService
             .Crop(srcRect)
             .Resize(blurW, baseHeight, KnownResamplers.Bicubic)
             .GaussianBlur(14f)
-            .Brightness(0.52f));
+            .Brightness(0.55f));
     }
 
     internal static Rectangle ToBoundedIntRect(RectF rect, int maxWidth, int maxHeight)
@@ -353,13 +403,13 @@ public sealed class ImageRenderService
         return ms.ToArray();
     }
 
-    private static Rgba32 ParseHexColorOrObsidian(string? hex)
+    private static Rgba32 ParseHexColorOrDefault(string? hex)
     {
         if (!string.IsNullOrWhiteSpace(hex) && Color.TryParseHex(hex.Trim(), out Color parsed))
         {
             return parsed.ToPixel<Rgba32>();
         }
-        return new Rgba32(9, 9, 11, 255);
+        return new Rgba32(15, 23, 42, 255);
     }
 
     private static void CleanupOldCacheFiles(string directory, IEnumerable<string> keepFiles)
@@ -381,8 +431,7 @@ public sealed class ImageRenderService
     }
 
     /// <summary>
-    /// Generates 3 high-resolution (3840x1080) obsidian/emerald/amber dual-screen panoramic wallpapers
-    /// so users can immediately test dual-monitor spanning across both screens.
+    /// Generates 3 high-resolution (3840x1080) Blue, White &amp; Gold dual-screen panoramic wallpapers.
     /// </summary>
     public static async Task<IReadOnlyList<string>> GenerateSamplePanoramasAsync(string outputDir)
     {
@@ -393,7 +442,7 @@ public sealed class ImageRenderService
             const int h = 1080;
             var created = new List<string>();
 
-            string p1 = Path.Combine(outputDir, "SpanWall_Sample_01_Emerald_Horizon_32x9.png");
+            string p1 = Path.Combine(outputDir, "Wallpaper_Sample_01_Cobalt_Gold_Horizon_32x9.png");
             if (!File.Exists(p1))
             {
                 using var img = new Image<Rgba32>(w, h);
@@ -406,15 +455,14 @@ public sealed class ImageRenderService
                         for (int x = 0; x < row.Length; x++)
                         {
                             double nx = (double)x / w;
-                            double ridgeY = 0.54 - 0.08 * Math.Sin(nx * Math.PI * 2.0) + 0.03 * Math.Cos(nx * Math.PI * 5.0);
+                            double ridgeY = 0.56 - 0.07 * Math.Sin(nx * Math.PI * 2.0) + 0.025 * Math.Cos(nx * Math.PI * 5.0);
                             double dist = Math.Abs(ny - ridgeY);
-                            double glow = Math.Exp(-dist * 18.0);
-                            double core = Math.Exp(-dist * 160.0);
-                            double below = ny > ridgeY ? Math.Exp(-(ny - ridgeY) * 3.5) * 0.35 : 0.0;
+                            double goldGlow = Math.Exp(-dist * 20.0);
+                            double goldCore = Math.Exp(-dist * 170.0);
 
-                            byte r = (byte)Math.Clamp(9 + glow * 8 + core * 95 + below * 4, 0, 255);
-                            byte g = (byte)Math.Clamp(9 + glow * 135 + core * 225 + below * 55, 0, 255);
-                            byte b = (byte)Math.Clamp(11 + glow * 95 + core * 165 + below * 42, 0, 255);
+                            byte r = (byte)Math.Clamp(14 + (1 - ny) * 28 + goldGlow * 215 + goldCore * 250, 0, 255);
+                            byte g = (byte)Math.Clamp(38 + (1 - ny) * 72 + goldGlow * 155 + goldCore * 225, 0, 255);
+                            byte b = (byte)Math.Clamp(98 + (1 - ny) * 125 + goldGlow * 28 + goldCore * 165, 0, 255);
                             row[x] = new Rgba32(r, g, b, 255);
                         }
                     }
@@ -423,7 +471,7 @@ public sealed class ImageRenderService
             }
             created.Add(p1);
 
-            string p2 = Path.Combine(outputDir, "SpanWall_Sample_02_Obsidian_Amber_32x9.png");
+            string p2 = Path.Combine(outputDir, "Wallpaper_Sample_02_Arctic_White_Blue_32x9.png");
             if (!File.Exists(p2))
             {
                 using var img = new Image<Rgba32>(w, h);
@@ -436,17 +484,13 @@ public sealed class ImageRenderService
                         for (int x = 0; x < row.Length; x++)
                         {
                             double nx = (double)x / w;
-                            double dune1 = 0.58 + 0.09 * Math.Sin(nx * Math.PI * 1.5 + 0.6);
-                            double dune2 = 0.46 - 0.06 * Math.Cos(nx * Math.PI * 2.4);
-                            double g1 = Math.Exp(-Math.Abs(ny - dune1) * 24.0);
-                            double c1 = Math.Exp(-Math.Abs(ny - dune1) * 180.0);
-                            double g2 = Math.Exp(-Math.Abs(ny - dune2) * 20.0);
+                            double wave = 0.52 + 0.08 * Math.Sin(nx * Math.PI * 1.6 + 0.5);
+                            bool below = ny > wave;
+                            double edge = Math.Exp(-Math.Abs(ny - wave) * 120.0);
 
-                            double shade = ny > dune1 ? 0.14 * Math.Exp(-(ny - dune1) * 4.0) : 0.0;
-
-                            byte r = (byte)Math.Clamp(9 + g1 * 180 + c1 * 245 + g2 * 25 + shade * 160, 0, 255);
-                            byte g = (byte)Math.Clamp(9 + g1 * 110 + c1 * 185 + g2 * 135 + shade * 95, 0, 255);
-                            byte b = (byte)Math.Clamp(11 + g1 * 12 + c1 * 45 + g2 * 95 + shade * 18, 0, 255);
+                            byte r = (byte)Math.Clamp((below ? 29 : 235) + edge * 245, 0, 255);
+                            byte g = (byte)Math.Clamp((below ? 78 : 243) + edge * 180, 0, 255);
+                            byte b = (byte)Math.Clamp((below ? 216 : 255) + edge * 40, 0, 255);
                             row[x] = new Rgba32(r, g, b, 255);
                         }
                     }
@@ -455,7 +499,7 @@ public sealed class ImageRenderService
             }
             created.Add(p2);
 
-            string p3 = Path.Combine(outputDir, "SpanWall_Sample_03_Teal_Grid_32x9.png");
+            string p3 = Path.Combine(outputDir, "Wallpaper_Sample_03_Royal_Blue_Grid_32x9.png");
             if (!File.Exists(p3))
             {
                 using var img = new Image<Rgba32>(w, h);
@@ -466,18 +510,16 @@ public sealed class ImageRenderService
                         Span<Rgba32> row = accessor.GetRowSpan(y);
                         double ny = (double)y / h;
                         bool hGrid = (y % 135) < 2;
-                        double horizonGlow = Math.Exp(-Math.Abs(ny - 0.5) * 14.0);
                         double horizonLine = Math.Exp(-Math.Abs(ny - 0.5) * 220.0);
 
                         for (int x = 0; x < row.Length; x++)
                         {
                             bool vGrid = (x % 240) < 2;
                             double grid = (hGrid || vGrid) ? 1.0 : 0.0;
-                            double radial = 1.0 - Math.Min(1.0, Math.Abs(((double)x / w) - 0.5) * 1.4);
 
-                            byte r = (byte)Math.Clamp(9 + grid * 10 + horizonGlow * 12 + horizonLine * 90, 0, 255);
-                            byte g = (byte)Math.Clamp(9 + grid * 38 + horizonGlow * (85 * radial + 30) + horizonLine * 220, 0, 255);
-                            byte b = (byte)Math.Clamp(11 + grid * 34 + horizonGlow * (75 * radial + 25) + horizonLine * 195, 0, 255);
+                            byte r = (byte)Math.Clamp(18 + grid * 45 + horizonLine * 245, 0, 255);
+                            byte g = (byte)Math.Clamp(52 + grid * 85 + horizonLine * 175, 0, 255);
+                            byte b = (byte)Math.Clamp(135 + grid * 110 + horizonLine * 35, 0, 255);
                             row[x] = new Rgba32(r, g, b, 255);
                         }
                     }

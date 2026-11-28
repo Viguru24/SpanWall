@@ -27,6 +27,7 @@ public sealed class WallpaperTileItem : INotifyPropertyChanged
     public string FileName => Source.FileName;
     public string ResolutionLabel => Source.ResolutionLabel;
     public string AspectLabel => Source.AspectLabel;
+    public bool IsVideo => Source.IsVideo;
     public DateTime LastWriteUtc => Source.LastWriteUtc;
 
     public BitmapImage? Thumbnail

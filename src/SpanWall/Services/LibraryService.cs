@@ -5,13 +5,15 @@ using SpanWall.Models;
 namespace SpanWall.Services;
 
 /// <summary>
-/// Scans wallpaper folders, reads image headers cheaply, and watches folders for newly created images.
+/// Scans wallpaper folders for both images and videos, reads headers cheaply,
+/// and watches folders live for newly added media.
 /// </summary>
 public sealed class LibraryService : IDisposable
 {
     public static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"
+        ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif",
+        ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".wmv", ".avi"
     };
 
     private readonly List<FileSystemWatcher> _watchers = new();
@@ -74,21 +76,26 @@ public sealed class LibraryService : IDisposable
                             continue;
                         }
 
-                        ImageInfo? header = null;
-                        try
+                        int width = 0;
+                        int height = 0;
+                        if (!WallpaperItem.IsVideoPath(file))
                         {
-                            header = Image.Identify(file);
-                        }
-                        catch
-                        {
-                            // File may be temporarily locked while the user's app finishes writing it.
+                            try
+                            {
+                                ImageInfo? header = Image.Identify(file);
+                                width = header?.Width ?? 0;
+                                height = header?.Height ?? 0;
+                            }
+                            catch
+                            {
+                            }
                         }
 
                         items.Add(new WallpaperItem
                         {
                             FilePath = file,
-                            Width = header?.Width ?? 0,
-                            Height = header?.Height ?? 0,
+                            Width = width,
+                            Height = height,
                             LastWriteUtc = info.LastWriteTimeUtc,
                             IsFavorite = favorites.Contains(file),
                             IsExcluded = excluded.Contains(file)

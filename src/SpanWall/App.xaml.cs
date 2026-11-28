@@ -47,6 +47,7 @@ public partial class App : Application
         var applier = new WindowsWallpaperApplier();
         var monitorService = new MonitorService(applier);
         var renderService = new ImageRenderService();
+        var videoHostService = new DesktopVideoHostService();
         var libraryService = new LibraryService();
         var thumbService = new ThumbnailService(settingsService.ThumbnailsDirectory);
         var rotationEngine = new RotationEngine();
@@ -58,6 +59,7 @@ public partial class App : Application
             applier,
             monitorService,
             renderService,
+            videoHostService,
             libraryService,
             thumbService,
             rotationEngine,
@@ -73,7 +75,6 @@ public partial class App : Application
         }
         else
         {
-            // Force HWND creation while remaining hidden so global hotkeys work even when launched minimized.
             _mainWindow.EnsureHandleCreated();
         }
     }

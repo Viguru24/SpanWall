@@ -7,7 +7,7 @@ using Forms = System.Windows.Forms;
 namespace SpanWall.Services;
 
 /// <summary>
-/// Manages the Windows notification area (system tray) icon and dark obsidian context menu.
+/// Manages the Windows notification area (system tray) icon and clean White, Blue &amp; Gold context menu.
 /// </summary>
 public sealed class TrayIconService : IDisposable
 {
@@ -29,20 +29,20 @@ public sealed class TrayIconService : IDisposable
 
     public TrayIconService()
     {
-        (_trayIcon, _trayIconHandle) = CreateDualMonitorTrayIcon();
+        (_trayIcon, _trayIconHandle) = CreateCleanTrayIcon();
 
         var menu = new Forms.ContextMenuStrip
         {
-            Renderer = new ObsidianToolStripRenderer(),
-            BackColor = Drawing.Color.FromArgb(18, 18, 21),
-            ForeColor = Drawing.Color.FromArgb(244, 244, 245),
+            Renderer = new LightBlueGoldToolStripRenderer(),
+            BackColor = Drawing.Color.White,
+            ForeColor = Drawing.Color.FromArgb(15, 23, 42),
             ShowImageMargin = true
         };
 
-        _statusItem = new Forms.ToolStripMenuItem("SpanWall · Ready")
+        _statusItem = new Forms.ToolStripMenuItem("Wallpaper · Ready")
         {
             Enabled = false,
-            ForeColor = Drawing.Color.FromArgb(52, 211, 153)
+            ForeColor = Drawing.Color.FromArgb(29, 78, 216)
         };
         menu.Items.Add(_statusItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -62,19 +62,20 @@ public sealed class TrayIconService : IDisposable
         menu.Items.Add(new Forms.ToolStripSeparator());
 
         var layoutSub = new Forms.ToolStripMenuItem("Layout Mode");
+        AddLayoutOption(layoutSub, LayoutMode.AutoSmart, "Auto Smart (Panoramas Span, 16:9 Per-Screen)");
+        AddLayoutOption(layoutSub, LayoutMode.PerMonitorIndependent, "Per-Monitor Independent");
         AddLayoutOption(layoutSub, LayoutMode.SmartPhysicalSpan, "Smart Physical Span");
         AddLayoutOption(layoutSub, LayoutMode.PixelExactSpan, "Pixel Exact Span");
-        AddLayoutOption(layoutSub, LayoutMode.PerMonitorIndependent, "Per-Monitor Independent");
         AddLayoutOption(layoutSub, LayoutMode.MirrorDuplicate, "Mirror / Duplicate");
         menu.Items.Add(layoutSub);
 
-        var revealItem = new Forms.ToolStripMenuItem("Open Current Image in Explorer");
+        var revealItem = new Forms.ToolStripMenuItem("Open Current Media in Explorer");
         revealItem.Click += (_, _) => RevealCurrentRequested?.Invoke(this, EventArgs.Empty);
         menu.Items.Add(revealItem);
 
         menu.Items.Add(new Forms.ToolStripSeparator());
 
-        var openItem = new Forms.ToolStripMenuItem("Open SpanWall")
+        var openItem = new Forms.ToolStripMenuItem("Open Wallpaper")
         {
             Font = new Drawing.Font("Segoe UI", 9f, Drawing.FontStyle.Bold)
         };
@@ -88,7 +89,7 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon = new Forms.NotifyIcon
         {
             Icon = _trayIcon,
-            Text = "SpanWall · Multi-Monitor Wallpapers",
+            Text = "Wallpaper · Multi-Monitor & Video Studio",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -105,7 +106,6 @@ public sealed class TrayIconService : IDisposable
             kvp.Value.Checked = kvp.Key == activeMode;
         }
 
-        // NotifyIcon.Text has a strict 127-char limit in Win32.
         string safeTip = tooltipText.Length > 120 ? tooltipText[..120] + "…" : tooltipText;
         _notifyIcon.Text = safeTip;
     }
@@ -118,7 +118,7 @@ public sealed class TrayIconService : IDisposable
         parent.DropDownItems.Add(item);
     }
 
-    private static (Drawing.Icon Icon, IntPtr Handle) CreateDualMonitorTrayIcon()
+    private static (Drawing.Icon Icon, IntPtr Handle) CreateCleanTrayIcon()
     {
         using var bmp = new Drawing.Bitmap(32, 32);
         using (Drawing.Graphics g = Drawing.Graphics.FromImage(bmp))
@@ -126,25 +126,22 @@ public sealed class TrayIconService : IDisposable
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Drawing.Color.Transparent);
 
-            using var bgBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(9, 9, 11));
-            using var borderPen = new Drawing.Pen(Drawing.Color.FromArgb(63, 63, 70), 1.5f);
-            using var emeraldBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(16, 185, 129));
-            using var tealBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(52, 211, 153));
+            using var bgBrush = new Drawing.SolidBrush(Drawing.Color.White);
+            using var borderPen = new Drawing.Pen(Drawing.Color.FromArgb(37, 99, 235), 1.8f);
+            using var royalBlue = new Drawing.SolidBrush(Drawing.Color.FromArgb(29, 78, 216));
+            using var skyBlue = new Drawing.SolidBrush(Drawing.Color.FromArgb(59, 130, 246));
+            using var goldBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(245, 158, 11));
 
-            // Obsidian rounded badge
-            using (var path = CreateRoundedRect(new Drawing.RectangleF(1, 1, 30, 30), 7))
+            using (GraphicsPath path = CreateRoundedRect(new Drawing.RectangleF(1.5f, 1.5f, 29f, 29f), 7f))
             {
                 g.FillPath(bgBrush, path);
                 g.DrawPath(borderPen, path);
             }
 
-            // Dual spanned screens motif
-            g.FillRectangle(emeraldBrush, 5, 9, 10, 14);
-            g.FillRectangle(tealBrush, 17, 10, 10, 12);
-
-            // Span horizon bar connecting across screens
-            using var highlight = new Drawing.SolidBrush(Drawing.Color.FromArgb(244, 244, 245));
-            g.FillRectangle(highlight, 5, 15, 22, 2);
+            g.FillRectangle(royalBlue, 5, 9, 10, 14);
+            g.FillRectangle(skyBlue, 17, 9, 10, 14);
+            g.FillEllipse(goldBrush, 20.5f, 11f, 3.5f, 3.5f);
+            g.FillRectangle(goldBrush, 5, 18.5f, 22, 2.2f);
         }
 
         IntPtr hIcon = bmp.GetHicon();
@@ -174,38 +171,39 @@ public sealed class TrayIconService : IDisposable
         }
     }
 
-    private sealed class ObsidianToolStripRenderer : Forms.ToolStripProfessionalRenderer
+    private sealed class LightBlueGoldToolStripRenderer : Forms.ToolStripProfessionalRenderer
     {
-        public ObsidianToolStripRenderer() : base(new ObsidianColorTable()) { }
+        public LightBlueGoldToolStripRenderer() : base(new LightBlueGoldColorTable()) { }
 
         protected override void OnRenderItemText(Forms.ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = e.Item.Enabled
-                ? Drawing.Color.FromArgb(244, 244, 245)
-                : Drawing.Color.FromArgb(52, 211, 153);
+                ? Drawing.Color.FromArgb(15, 23, 42)
+                : Drawing.Color.FromArgb(29, 78, 216);
             base.OnRenderItemText(e);
         }
     }
 
-    private sealed class ObsidianColorTable : Forms.ProfessionalColorTable
+    private sealed class LightBlueGoldColorTable : Forms.ProfessionalColorTable
     {
-        private static readonly Drawing.Color Bg = Drawing.Color.FromArgb(18, 18, 21);
-        private static readonly Drawing.Color Hover = Drawing.Color.FromArgb(39, 39, 42);
-        private static readonly Drawing.Color Border = Drawing.Color.FromArgb(63, 63, 70);
-        private static readonly Drawing.Color Emerald = Drawing.Color.FromArgb(16, 185, 129);
+        private static readonly Drawing.Color Bg = Drawing.Color.White;
+        private static readonly Drawing.Color Hover = Drawing.Color.FromArgb(239, 246, 255);
+        private static readonly Drawing.Color Border = Drawing.Color.FromArgb(203, 213, 225);
+        private static readonly Drawing.Color Blue = Drawing.Color.FromArgb(37, 99, 235);
+        private static readonly Drawing.Color GoldTint = Drawing.Color.FromArgb(254, 243, 199);
 
         public override Drawing.Color ToolStripDropDownBackground => Bg;
         public override Drawing.Color ImageMarginGradientBegin => Bg;
         public override Drawing.Color ImageMarginGradientMiddle => Bg;
         public override Drawing.Color ImageMarginGradientEnd => Bg;
         public override Drawing.Color MenuBorder => Border;
-        public override Drawing.Color MenuItemBorder => Emerald;
+        public override Drawing.Color MenuItemBorder => Blue;
         public override Drawing.Color MenuItemSelected => Hover;
         public override Drawing.Color MenuItemSelectedGradientBegin => Hover;
         public override Drawing.Color MenuItemSelectedGradientEnd => Hover;
         public override Drawing.Color SeparatorDark => Border;
         public override Drawing.Color SeparatorLight => Border;
-        public override Drawing.Color CheckBackground => Drawing.Color.FromArgb(6, 78, 59);
-        public override Drawing.Color CheckSelectedBackground => Emerald;
+        public override Drawing.Color CheckBackground => GoldTint;
+        public override Drawing.Color CheckSelectedBackground => GoldTint;
     }
 }

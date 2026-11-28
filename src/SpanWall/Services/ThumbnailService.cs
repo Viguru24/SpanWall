@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -6,11 +7,12 @@ using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Jpeg;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
+using SpanWall.Models;
 
 namespace SpanWall.Services;
 
 /// <summary>
-/// Generates and caches crisp JPEG thumbnails on disk for fast WPF virtualized grid scrolling.
+/// Generates and caches crisp JPEG thumbnails on disk for both static images and video wallpapers.
 /// </summary>
 public sealed class ThumbnailService
 {
@@ -23,18 +25,35 @@ public sealed class ThumbnailService
         Directory.CreateDirectory(_thumbsDirectory);
     }
 
+    public string GetOrCreateVideoFramePath(string videoPath, DateTime lastWriteUtc)
+    {
+        string cachePath = GetCachePath(videoPath, lastWriteUtc, maxSize: 640);
+        if (File.Exists(cachePath))
+        {
+            return cachePath;
+        }
+
+        if (TryExtractVideoFrameWithFfmpeg(videoPath, cachePath, 640))
+        {
+            return cachePath;
+        }
+
+        CreateFallbackVideoCard(cachePath, 640, 360);
+        return cachePath;
+    }
+
     public async Task<BitmapImage?> GetThumbnailAsync(
-        string imagePath,
+        string mediaPath,
         DateTime lastWriteUtc,
         int maxSize = 280,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+        if (string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath))
         {
             return null;
         }
 
-        string cachePath = GetCachePath(imagePath, lastWriteUtc, maxSize);
+        string cachePath = GetCachePath(mediaPath, lastWriteUtc, maxSize);
         if (File.Exists(cachePath))
         {
             return LoadFrozenBitmap(cachePath);
@@ -45,19 +64,32 @@ public sealed class ThumbnailService
         {
             if (!File.Exists(cachePath))
             {
-                using Image<Rgba32> img = await Image.LoadAsync<Rgba32>(imagePath, cancellationToken).ConfigureAwait(false);
-                img.Mutate(ctx => ctx
-                    .AutoOrient()
-                    .Resize(new ResizeOptions
+                if (WallpaperItem.IsVideoPath(mediaPath))
+                {
+                    await Task.Run(() =>
                     {
-                        Mode = ResizeMode.Max,
-                        Size = new Size(maxSize, maxSize),
-                        Sampler = KnownResamplers.Bicubic
-                    }));
+                        if (!TryExtractVideoFrameWithFfmpeg(mediaPath, cachePath, maxSize))
+                        {
+                            CreateFallbackVideoCard(cachePath, maxSize, (int)(maxSize * 0.5625));
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    using Image<Rgba32> img = await Image.LoadAsync<Rgba32>(mediaPath, cancellationToken).ConfigureAwait(false);
+                    img.Mutate(ctx => ctx
+                        .AutoOrient()
+                        .Resize(new ResizeOptions
+                        {
+                            Mode = ResizeMode.Max,
+                            Size = new Size(maxSize, maxSize),
+                            Sampler = KnownResamplers.Bicubic
+                        }));
 
-                string tmp = cachePath + ".tmp";
-                await img.SaveAsJpegAsync(tmp, new JpegEncoder { Quality = 84 }, cancellationToken).ConfigureAwait(false);
-                File.Move(tmp, cachePath, overwrite: true);
+                    string tmp = cachePath + ".tmp";
+                    await img.SaveAsJpegAsync(tmp, new JpegEncoder { Quality = 84 }, cancellationToken).ConfigureAwait(false);
+                    File.Move(tmp, cachePath, overwrite: true);
+                }
             }
 
             return LoadFrozenBitmap(cachePath);
@@ -72,9 +104,76 @@ public sealed class ThumbnailService
         }
     }
 
-    private string GetCachePath(string imagePath, DateTime lastWriteUtc, int maxSize)
+    private static bool TryExtractVideoFrameWithFfmpeg(string videoPath, string outJpgPath, int maxWidth)
     {
-        string raw = $"{imagePath.ToLowerInvariant()}|{lastWriteUtc.Ticks}|{maxSize}";
+        try
+        {
+            string tmp = outJpgPath + ".tmp.jpg";
+            var psi = new ProcessStartInfo
+            {
+                FileName = "ffmpeg",
+                Arguments = $"-y -ss 00:00:00.500 -i \"{videoPath}\" -frames:v 1 -vf \"scale='min({maxWidth},iw)':-2\" -q:v 4 \"{tmp}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+
+            using Process? proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return false;
+            }
+
+            if (!proc.WaitForExit(4500))
+            {
+                try { proc.Kill(); } catch { }
+                return false;
+            }
+
+            if (File.Exists(tmp) && new FileInfo(tmp).Length > 0)
+            {
+                File.Move(tmp, outJpgPath, overwrite: true);
+                return true;
+            }
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    private static void CreateFallbackVideoCard(string outJpgPath, int width, int height)
+    {
+        try
+        {
+            using var img = new Image<Rgba32>(width, height);
+            img.ProcessPixelRows(accessor =>
+            {
+                for (int y = 0; y < accessor.Height; y++)
+                {
+                    Span<Rgba32> row = accessor.GetRowSpan(y);
+                    double ny = (double)y / height;
+                    for (int x = 0; x < row.Length; x++)
+                    {
+                        double nx = (double)x / width;
+                        byte r = (byte)Math.Clamp(22 + nx * 25, 0, 255);
+                        byte g = (byte)Math.Clamp(65 + ny * 55, 0, 255);
+                        byte b = (byte)Math.Clamp(175 + (1 - ny) * 60, 0, 255);
+                        row[x] = new Rgba32(r, g, b, 255);
+                    }
+                }
+            });
+            img.SaveAsJpeg(outJpgPath, new JpegEncoder { Quality = 85 });
+        }
+        catch
+        {
+        }
+    }
+
+    private string GetCachePath(string mediaPath, DateTime lastWriteUtc, int maxSize)
+    {
+        string raw = $"{mediaPath.ToLowerInvariant()}|{lastWriteUtc.Ticks}|{maxSize}";
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
         return Path.Combine(_thumbsDirectory, Convert.ToHexString(hash)[..24] + ".jpg");
     }

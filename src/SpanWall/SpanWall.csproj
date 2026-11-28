@@ -8,9 +8,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\wallpaper.ico</ApplicationIcon>
     <AssemblyName>SpanWall</AssemblyName>
     <RootNamespace>SpanWall</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
@@ -18,6 +19,10 @@
     <!-- Prevent WinForms / System.Drawing implicit usings from colliding with WPF -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\wallpaper.ico" />
   </ItemGroup>
 
   <ItemGroup>

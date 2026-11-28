@@ -7,7 +7,8 @@ public enum LayoutMode
     SmartPhysicalSpan,
     PixelExactSpan,
     PerMonitorIndependent,
-    MirrorDuplicate
+    MirrorDuplicate,
+    AutoSmart
 }
 
 public enum FitMode
@@ -33,10 +34,15 @@ public enum IntervalUnit
 }
 
 /// <summary>
-/// Represents an image discovered in one of the user's wallpaper folders.
+/// Represents an image or video discovered in one of the user's wallpaper folders.
 /// </summary>
 public sealed class WallpaperItem
 {
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".wmv", ".avi"
+    };
+
     public required string FilePath { get; init; }
     public string FileName => Path.GetFileName(FilePath);
     public string FolderPath => Path.GetDirectoryName(FilePath) ?? string.Empty;
@@ -45,8 +51,19 @@ public sealed class WallpaperItem
     public DateTime LastWriteUtc { get; init; }
     public bool IsFavorite { get; set; }
     public bool IsExcluded { get; set; }
-    public string AspectLabel => ComputeAspectLabel(Width, Height);
-    public string ResolutionLabel => Width > 0 && Height > 0 ? $"{Width}×{Height}" : "Unknown";
+    public bool IsVideo => IsVideoPath(FilePath);
+    public string AspectLabel => IsVideo
+        ? (Width > 0 && Height > 0 ? $"VIDEO · {ComputeAspectLabel(Width, Height)}" : "VIDEO")
+        : ComputeAspectLabel(Width, Height);
+    public string ResolutionLabel => Width > 0 && Height > 0
+        ? $"{Width}×{Height}"
+        : (IsVideo ? "GPU Video" : "Image");
+
+    public static bool IsVideoPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        return VideoExtensions.Contains(Path.GetExtension(path));
+    }
 
     public static string ComputeAspectLabel(int width, int height)
     {
@@ -75,9 +92,9 @@ public sealed class AppSettings
     public List<string> Folders { get; set; } = new();
     public bool IncludeSubfolders { get; set; } = true;
 
-    public LayoutMode LayoutMode { get; set; } = LayoutMode.SmartPhysicalSpan;
+    public LayoutMode LayoutMode { get; set; } = LayoutMode.PerMonitorIndependent;
     public FitMode FitMode { get; set; } = FitMode.FillCrop;
-    public string SolidBackgroundHex { get; set; } = "#09090B";
+    public string SolidBackgroundHex { get; set; } = "#0F172A";
 
     public double BezelGapMm { get; set; } = 0.0;
     public double GlobalVerticalOffset { get; set; } = 0.0;
@@ -97,6 +114,10 @@ public sealed class AppSettings
 
     public List<string> LastAppliedPaths { get; set; } = new();
     public bool ChangeOnStartup { get; set; } = false;
+
+    // Video settings
+    public bool MuteVideoAudio { get; set; } = true;
+    public double VideoVolume { get; set; } = 0.35;
 
     // Windows Integration
     public bool StartWithWindows { get; set; } = false;
@@ -142,6 +163,8 @@ public sealed class AppSettings
             ExcludedPaths = new HashSet<string>(ExcludedPaths, StringComparer.OrdinalIgnoreCase),
             LastAppliedPaths = new List<string>(LastAppliedPaths),
             ChangeOnStartup = ChangeOnStartup,
+            MuteVideoAudio = MuteVideoAudio,
+            VideoVolume = VideoVolume,
             StartWithWindows = StartWithWindows,
             MinimizeToTrayOnClose = MinimizeToTrayOnClose,
             PauseWhenFullscreen = PauseWhenFullscreen,
