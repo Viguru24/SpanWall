@@ -1,0 +1,1399 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using SpanWall.Interop;
+using SpanWall.Models;
+using SpanWall.Services;
+using IOPath = System.IO.Path;
+
+namespace SpanWall;
+
+public partial class MainWindow : Window
+{
+    private readonly SettingsService _settingsService;
+    private readonly IWallpaperApplier _applier;
+    private readonly MonitorService _monitorService;
+    private readonly ImageRenderService _renderService;
+    private readonly LibraryService _libraryService;
+    private readonly ThumbnailService _thumbService;
+    private readonly RotationEngine _rotationEngine;
+    private readonly WindowsIntegrationService _windowsIntegration;
+    private readonly TrayIconService _trayService;
+
+    private readonly ObservableCollection<FolderChipItem> _folderChips = new();
+    private readonly ObservableCollection<WallpaperTileItem> _filteredTiles = new();
+    private readonly ObservableCollection<MonitorCalibrationItem> _calibrationItems = new();
+    private readonly List<WallpaperTileItem> _allTiles = new();
+
+    private readonly DispatcherTimer _rotationTickTimer;
+    private readonly DispatcherTimer _previewDebounceTimer;
+    private readonly DispatcherTimer _reapplyDebounceTimer;
+
+    private AppSettings _settings;
+    private IReadOnlyList<MonitorInfo> _monitors = Array.Empty<MonitorInfo>();
+    private List<string> _previewPaths = new();
+    private Dictionary<string, BitmapImage> _previewBitmaps = new(StringComparer.OrdinalIgnoreCase);
+
+    private CancellationTokenSource? _previewCts;
+    private CancellationTokenSource? _applyCts;
+    private DateTime _nextRotationUtc;
+    private TimeSpan _remainingBeforePause;
+    private bool _isManualPaused;
+    private bool _isSyncingUi;
+    private bool _isExiting;
+    private bool _hasUnappliedPreviewEdits;
+
+    public MainWindow(
+        SettingsService settingsService,
+        IWallpaperApplier applier,
+        MonitorService monitorService,
+        ImageRenderService renderService,
+        LibraryService libraryService,
+        ThumbnailService thumbService,
+        RotationEngine rotationEngine,
+        WindowsIntegrationService windowsIntegration,
+        TrayIconService trayService,
+        bool startMinimized)
+    {
+        InitializeComponent();
+
+        _settingsService = settingsService;
+        _applier = applier;
+        _monitorService = monitorService;
+        _renderService = renderService;
+        _libraryService = libraryService;
+        _thumbService = thumbService;
+        _rotationEngine = rotationEngine;
+        _windowsIntegration = windowsIntegration;
+        _trayService = trayService;
+
+        _settings = _settingsService.Load();
+        if (_settings.StartWithWindows != WindowsIntegrationService.IsStartupEnabled())
+        {
+            _settings.StartWithWindows = WindowsIntegrationService.IsStartupEnabled();
+        }
+
+        FolderChipsControl.ItemsSource = _folderChips;
+        LibraryListBox.ItemsSource = _filteredTiles;
+        MonitorCalibrationList.ItemsSource = _calibrationItems;
+
+        _rotationTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _rotationTickTimer.Tick += RotationTickTimer_Tick;
+
+        _previewDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _previewDebounceTimer.Tick += async (_, _) =>
+        {
+            _previewDebounceTimer.Stop();
+            await RenderLivePreviewAsync();
+        };
+
+        _reapplyDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
+        _reapplyDebounceTimer.Tick += async (_, _) =>
+        {
+            _reapplyDebounceTimer.Stop();
+            if (_hasUnappliedPreviewEdits && _previewPaths.Count > 0)
+            {
+                _hasUnappliedPreviewEdits = false;
+                await ApplySelectionToDesktopAsync(_previewPaths, recordHistory: false);
+            }
+        };
+
+        HookServiceEvents();
+        SyncControlsFromSettings();
+        RefreshDisplays();
+
+        _remainingBeforePause = _settings.GetRotationInterval();
+        _nextRotationUtc = DateTime.UtcNow + _remainingBeforePause;
+        _rotationTickTimer.Start();
+
+        Loaded += MainWindow_Loaded;
+        SourceInitialized += MainWindow_SourceInitialized;
+
+        _ = InitializeLibraryAsync(isStartup: true);
+    }
+
+    public void EnsureHandleCreated()
+    {
+        var helper = new WindowInteropHelper(this);
+        helper.EnsureHandle();
+        Win32Native.ApplyObsidianTitleBar(helper.Handle);
+        _windowsIntegration.AttachWindowHotkeys(helper.Handle, _settings.EnableGlobalHotkeys);
+    }
+
+    public void RestoreFromTray()
+    {
+        if (!IsVisible)
+        {
+            Show();
+        }
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    private void MainWindow_SourceInitialized(object? sender, EventArgs e)
+    {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        Win32Native.ApplyObsidianTitleBar(hwnd);
+        _windowsIntegration.AttachWindowHotkeys(hwnd, _settings.EnableGlobalHotkeys);
+    }
+
+    private void MainWindow_Loaded(object? sender, RoutedEventArgs e)
+    {
+        DrawPreviewStage();
+    }
+
+    private void HookServiceEvents()
+    {
+        _libraryService.LibraryChanged += (_, _) =>
+            Dispatcher.BeginInvoke(async () => await InitializeLibraryAsync(isStartup: false));
+
+        _windowsIntegration.DisplaySettingsChangedDebounced += (_, _) =>
+            Dispatcher.BeginInvoke(async () =>
+            {
+                RefreshDisplays();
+                if (_settings.ReapplyOnDisplayChange && _rotationEngine.CurrentSelection.Count > 0)
+                {
+                    await ApplySelectionToDesktopAsync(_rotationEngine.CurrentSelection, recordHistory: false);
+                }
+                else
+                {
+                    await RenderLivePreviewAsync();
+                }
+            });
+
+        _windowsIntegration.SessionOrPowerStateChanged += (_, _) =>
+            Dispatcher.BeginInvoke(UpdateCountdownAndTrayUi);
+
+        _windowsIntegration.HotkeyNextPressed += (_, _) =>
+            Dispatcher.BeginInvoke(async () => await AdvanceWallpaperAsync());
+
+        _windowsIntegration.HotkeyPreviousPressed += (_, _) =>
+            Dispatcher.BeginInvoke(async () => await PreviousWallpaperAsync());
+
+        _windowsIntegration.HotkeyTogglePausePressed += (_, _) =>
+            Dispatcher.BeginInvoke(TogglePause);
+
+        _trayService.OpenRequested += (_, _) => Dispatcher.BeginInvoke(RestoreFromTray);
+        _trayService.NextRequested += (_, _) => Dispatcher.BeginInvoke(async () => await AdvanceWallpaperAsync());
+        _trayService.PreviousRequested += (_, _) => Dispatcher.BeginInvoke(async () => await PreviousWallpaperAsync());
+        _trayService.TogglePauseRequested += (_, _) => Dispatcher.BeginInvoke(TogglePause);
+        _trayService.LayoutModeSelected += (_, mode) => Dispatcher.BeginInvoke(async () =>
+        {
+            _settings.LayoutMode = mode;
+            SaveSettings();
+            SyncControlsFromSettings();
+            DrawPreviewStage();
+            if (_rotationEngine.CurrentSelection.Count > 0)
+            {
+                await ApplySelectionToDesktopAsync(_rotationEngine.CurrentSelection, recordHistory: false);
+            }
+            else
+            {
+                await RenderLivePreviewAsync();
+            }
+        });
+        _trayService.RevealCurrentRequested += (_, _) => Dispatcher.BeginInvoke(RevealCurrentWallpaperInExplorer);
+        _trayService.ExitRequested += (_, _) => Dispatcher.BeginInvoke(ExitApplication);
+    }
+
+    private void SyncControlsFromSettings()
+    {
+        _isSyncingUi = true;
+        try
+        {
+            LayoutSmartSpanRadio.IsChecked = _settings.LayoutMode == LayoutMode.SmartPhysicalSpan;
+            LayoutPixelSpanRadio.IsChecked = _settings.LayoutMode == LayoutMode.PixelExactSpan;
+            LayoutPerMonitorRadio.IsChecked = _settings.LayoutMode == LayoutMode.PerMonitorIndependent;
+            LayoutMirrorRadio.IsChecked = _settings.LayoutMode == LayoutMode.MirrorDuplicate;
+
+            FitFillRadio.IsChecked = _settings.FitMode == FitMode.FillCrop;
+            FitBlurRadio.IsChecked = _settings.FitMode == FitMode.FitBlurBackdrop;
+            FitSolidRadio.IsChecked = _settings.FitMode == FitMode.FitSolidColor;
+
+            BezelGapSlider.Value = _settings.BezelGapMm;
+            ZoomSlider.Value = _settings.Zoom;
+            HorizontalOffsetSlider.Value = _settings.GlobalHorizontalOffset;
+            VerticalOffsetSlider.Value = _settings.GlobalVerticalOffset;
+            UpdateFramingLabels();
+
+            RotationEnabledCheck.IsChecked = _settings.RotationEnabled;
+            IntervalValueBox.Text = _settings.IntervalValue.ToString();
+            SelectComboTag(IntervalUnitCombo, _settings.IntervalUnit.ToString());
+            SelectComboTag(SortOrderCombo, _settings.SortOrder.ToString());
+
+            FavoritesOnlyCheck.IsChecked = _settings.FavoritesOnly;
+            IncludeSubfoldersCheck.IsChecked = _settings.IncludeSubfolders;
+            ChangeOnStartupCheck.IsChecked = _settings.ChangeOnStartup;
+
+            StartWithWindowsCheck.IsChecked = _settings.StartWithWindows;
+            MinimizeToTrayCheck.IsChecked = _settings.MinimizeToTrayOnClose;
+            PauseFullscreenCheck.IsChecked = _settings.PauseWhenFullscreen;
+            PauseLockedCheck.IsChecked = _settings.PauseWhenLocked;
+            PauseBatteryCheck.IsChecked = _settings.PauseOnBattery;
+            GlobalHotkeysCheck.IsChecked = _settings.EnableGlobalHotkeys;
+            ReapplyDisplayCheck.IsChecked = _settings.ReapplyOnDisplayChange;
+        }
+        finally
+        {
+            _isSyncingUi = false;
+        }
+    }
+
+    private static void SelectComboTag(ComboBox combo, string tag)
+    {
+        foreach (object item in combo.Items)
+        {
+            if (item is ComboBoxItem cbi && string.Equals(cbi.Tag?.ToString(), tag, StringComparison.OrdinalIgnoreCase))
+            {
+                combo.SelectedItem = cbi;
+                return;
+            }
+        }
+        if (combo.Items.Count > 0)
+        {
+            combo.SelectedIndex = 0;
+        }
+    }
+
+    private void RefreshDisplays()
+    {
+        _monitors = _monitorService.DetectMonitors(_settings.MonitorVerticalOffsetsMm);
+
+        _calibrationItems.Clear();
+        foreach (MonitorInfo m in _monitors)
+        {
+            _settings.MonitorVerticalOffsetsMm.TryGetValue(m.DevicePath, out double mm);
+            _calibrationItems.Add(new MonitorCalibrationItem
+            {
+                Monitor = m,
+                VerticalOffsetMm = mm
+            });
+        }
+
+        if (_monitors.Count == 0)
+        {
+            MonitorSummaryText.Text = "No active monitors detected";
+        }
+        else
+        {
+            string summary = $"{_monitors.Count} Display{(_monitors.Count == 1 ? "" : "s")} · " +
+                             string.Join(" + ", _monitors.Select(m => $"{m.FriendlyName} ({m.ResolutionLabel})"));
+            MonitorSummaryText.Text = summary;
+        }
+
+        DrawPreviewStage();
+    }
+
+    private async Task InitializeLibraryAsync(bool isStartup)
+    {
+        _libraryService.UpdateWatchers(_settings.Folders, _settings.IncludeSubfolders);
+        IReadOnlyList<WallpaperItem> scanned = await _libraryService.ScanFoldersAsync(
+            _settings.Folders,
+            _settings.IncludeSubfolders,
+            _settings.FavoritePaths,
+            _settings.ExcludedPaths);
+
+        _allTiles.Clear();
+        foreach (WallpaperItem item in scanned)
+        {
+            _allTiles.Add(new WallpaperTileItem
+            {
+                Source = item,
+                IsFavorite = item.IsFavorite
+            });
+        }
+
+        RebuildFolderChips();
+        _rotationEngine.UpdateLibrary(
+            scanned,
+            _settings.SortOrder,
+            _settings.FavoritesOnly,
+            _settings.ExcludedPaths,
+            _settings.FavoritePaths);
+
+        if (_settings.LastAppliedPaths.Count > 0)
+        {
+            List<string> existingLast = _settings.LastAppliedPaths.Where(File.Exists).ToList();
+            if (existingLast.Count > 0)
+            {
+                _rotationEngine.SeedInitialSelection(existingLast);
+                _previewPaths = existingLast;
+            }
+        }
+
+        if (_previewPaths.Count == 0 && _allTiles.Count > 0)
+        {
+            WallpaperTileItem? initial = _allTiles.FirstOrDefault(t => !t.Source.IsExcluded);
+            if (initial is not null)
+            {
+                _previewPaths = new List<string> { initial.FilePath };
+            }
+        }
+
+        ApplyLibraryFilter();
+        MarkActiveAndPreviewTiles();
+
+        if (isStartup && _settings.ChangeOnStartup && _rotationEngine.EligibleCount > 0)
+        {
+            await AdvanceWallpaperAsync();
+        }
+        else
+        {
+            await RenderLivePreviewAsync();
+        }
+
+        UpdateCountdownAndTrayUi();
+    }
+
+    private void RebuildFolderChips()
+    {
+        _folderChips.Clear();
+        foreach (string folder in _settings.Folders)
+        {
+            int count = _allTiles.Count(t => t.FilePath.StartsWith(folder, StringComparison.OrdinalIgnoreCase));
+            _folderChips.Add(new FolderChipItem
+            {
+                FolderPath = folder,
+                ImageCount = count
+            });
+        }
+    }
+
+    private void ApplyLibraryFilter()
+    {
+        bool favOnly = FilterFavRadio.IsChecked == true;
+        string query = SearchBox.Text?.Trim() ?? string.Empty;
+
+        IEnumerable<WallpaperTileItem> visible = _allTiles
+            .Where(t => !_settings.ExcludedPaths.Contains(t.FilePath))
+            .Where(t => !favOnly || t.IsFavorite);
+
+        if (!string.IsNullOrEmpty(query))
+        {
+            visible = visible.Where(t =>
+                t.FileName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                t.AspectLabel.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                t.ResolutionLabel.Contains(query, StringComparison.OrdinalIgnoreCase));
+        }
+
+        List<WallpaperTileItem> ordered = _settings.SortOrder switch
+        {
+            SortOrder.NameAscending => visible.OrderBy(t => t.FileName, StringComparer.OrdinalIgnoreCase).ToList(),
+            SortOrder.DateNewestFirst => visible.OrderByDescending(t => t.LastWriteUtc).ToList(),
+            SortOrder.DateOldestFirst => visible.OrderBy(t => t.LastWriteUtc).ToList(),
+            _ => visible.OrderByDescending(t => t.IsActive).ThenByDescending(t => t.LastWriteUtc).ToList()
+        };
+
+        _filteredTiles.Clear();
+        foreach (WallpaperTileItem tile in ordered)
+        {
+            _filteredTiles.Add(tile);
+        }
+
+        int totalActive = _allTiles.Count(t => !_settings.ExcludedPaths.Contains(t.FilePath));
+        LibraryCountText.Text = $"{_filteredTiles.Count} of {totalActive} image{(totalActive == 1 ? "" : "s")}";
+        EmptyLibraryOverlay.Visibility = totalActive == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void MarkActiveAndPreviewTiles()
+    {
+        var activeSet = new HashSet<string>(_settings.LastAppliedPaths, StringComparer.OrdinalIgnoreCase);
+        var previewSet = new HashSet<string>(_previewPaths, StringComparer.OrdinalIgnoreCase);
+
+        foreach (WallpaperTileItem tile in _allTiles)
+        {
+            tile.IsActive = activeSet.Contains(tile.FilePath);
+            tile.IsSelectedForPreview = previewSet.Contains(tile.FilePath);
+        }
+
+        if (_settings.LastAppliedPaths.Count > 0)
+        {
+            string names = string.Join("  +  ", _settings.LastAppliedPaths.Select(IOPath.GetFileName));
+            ActiveWallpaperSummaryText.Text = $"Desktop Active: {names}";
+        }
+        else if (_previewPaths.Count > 0)
+        {
+            string names = string.Join("  +  ", _previewPaths.Select(IOPath.GetFileName));
+            ActiveWallpaperSummaryText.Text = $"Previewing: {names} (click Apply to Desktop)";
+        }
+        else
+        {
+            ActiveWallpaperSummaryText.Text = "No wallpaper selected yet — add a folder or create 32:9 samples";
+        }
+    }
+
+    private async Task RenderLivePreviewAsync()
+    {
+        _previewCts?.Cancel();
+        _previewCts = new CancellationTokenSource();
+        CancellationToken ct = _previewCts.Token;
+
+        if (_monitors.Count == 0 || _previewPaths.Count == 0)
+        {
+            _previewBitmaps.Clear();
+            PreviewEmptyHint.Visibility = Visibility.Visible;
+            PreviewSourceLabel.Text = string.Empty;
+            DrawPreviewStage();
+            return;
+        }
+
+        PreviewEmptyHint.Visibility = Visibility.Collapsed;
+        PreviewSourceLabel.Text = string.Join(" · ", _previewPaths.Select(IOPath.GetFileName));
+
+        var req = new RenderRequest(
+            _monitors,
+            _previewPaths,
+            _settings.LayoutMode,
+            _settings.FitMode,
+            _settings.SolidBackgroundHex,
+            _settings.BezelGapMm,
+            _settings.GlobalHorizontalOffset,
+            _settings.GlobalVerticalOffset,
+            _settings.Zoom,
+            _settings.MonitorVerticalOffsetsMm,
+            _settingsService.CacheDirectory);
+
+        try
+        {
+            IReadOnlyDictionary<string, byte[]> slices = await _renderService.RenderPreviewSlicesAsync(req, 640, ct);
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var nextBitmaps = new Dictionary<string, BitmapImage>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kvp in slices)
+            {
+                using var ms = new MemoryStream(kvp.Value);
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.StreamSource = ms;
+                bmp.EndInit();
+                bmp.Freeze();
+                nextBitmaps[kvp.Key] = bmp;
+            }
+
+            _previewBitmaps = nextBitmaps;
+            DrawPreviewStage();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private void DrawPreviewStage()
+    {
+        PreviewCanvas.Children.Clear();
+        double cw = PreviewCanvas.ActualWidth;
+        double ch = PreviewCanvas.ActualHeight;
+        if (cw < 40 || ch < 40 || _monitors.Count == 0)
+        {
+            return;
+        }
+
+        LayoutMode visualMode = _settings.LayoutMode is LayoutMode.PerMonitorIndependent or LayoutMode.MirrorDuplicate
+            ? LayoutMode.SmartPhysicalSpan
+            : _settings.LayoutMode;
+
+        VirtualLayout layout = SpanGeometryEngine.ComputeVirtualLayout(
+            _monitors,
+            visualMode,
+            _settings.BezelGapMm,
+            _settings.MonitorVerticalOffsetsMm);
+
+        const double pad = 20.0;
+        double availW = Math.Max(20, cw - pad * 2);
+        double availH = Math.Max(20, ch - pad * 2);
+
+        double scale = Math.Min(
+            availW / Math.Max(0.001, layout.TotalCanvas.Width),
+            availH / Math.Max(0.001, layout.TotalCanvas.Height));
+
+        double totalDrawW = layout.TotalCanvas.Width * scale;
+        double totalDrawH = layout.TotalCanvas.Height * scale;
+        double originX = (cw - totalDrawW) * 0.5;
+        double originY = (ch - totalDrawH) * 0.5;
+
+        // Subtle horizontal center horizon alignment guide across both screens.
+        var guideLine = new Line
+        {
+            X1 = Math.Max(12, originX - 10),
+            X2 = Math.Min(cw - 12, originX + totalDrawW + 10),
+            Y1 = ch * 0.5,
+            Y2 = ch * 0.5,
+            Stroke = new SolidColorBrush(Color.FromArgb(40, 52, 211, 153)),
+            StrokeThickness = 1,
+            StrokeDashArray = new DoubleCollection { 4, 4 }
+        };
+        PreviewCanvas.Children.Add(guideLine);
+
+        foreach (MonitorCanvasRect mc in layout.Monitors)
+        {
+            double x = originX + mc.CanvasRect.X * scale;
+            double y = originY + mc.CanvasRect.Y * scale;
+            double w = Math.Max(40, mc.CanvasRect.Width * scale);
+            double h = Math.Max(30, mc.CanvasRect.Height * scale);
+
+            var innerGrid = new Grid();
+
+            if (_previewBitmaps.TryGetValue(mc.Monitor.DevicePath, out BitmapImage? bmp))
+            {
+                innerGrid.Children.Add(new Image
+                {
+                    Source = bmp,
+                    Stretch = Stretch.Fill
+                });
+            }
+
+            // Top-left display badge
+            var topBadge = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(205, 9, 9, 11)),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 2, 6, 2),
+                Margin = new Thickness(6),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            var topRow = new StackPanel { Orientation = Orientation.Horizontal };
+            if (mc.Monitor.IsPrimary)
+            {
+                topRow.Children.Add(new Ellipse
+                {
+                    Width = 6,
+                    Height = 6,
+                    Fill = (Brush)FindResource("EmeraldBrightBrush"),
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            topRow.Children.Add(new TextBlock
+            {
+                Text = $"{mc.Monitor.Index + 1} · {mc.Monitor.FriendlyName}",
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = (Brush)FindResource("TextPrimaryBrush")
+            });
+            topBadge.Child = topRow;
+            innerGrid.Children.Add(topBadge);
+
+            // Bottom-right specs pill
+            var specBadge = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(205, 9, 9, 11)),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 2, 6, 2),
+                Margin = new Thickness(6),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+            specBadge.Child = new TextBlock
+            {
+                Text = $"{mc.Monitor.ResolutionLabel} · {mc.Monitor.PhysicalSizeLabel}",
+                FontSize = 10,
+                Foreground = (Brush)FindResource("TextSecondaryBrush")
+            };
+            innerGrid.Children.Add(specBadge);
+
+            var frame = new Border
+            {
+                Width = w,
+                Height = h,
+                Background = (Brush)FindResource("ObsidianCardBrush"),
+                BorderBrush = mc.Monitor.IsPrimary
+                    ? (Brush)FindResource("EmeraldPrimaryBrush")
+                    : (Brush)FindResource("ObsidianBorderStrongBrush"),
+                BorderThickness = new Thickness(mc.Monitor.IsPrimary ? 1.5 : 1),
+                CornerRadius = new CornerRadius(6),
+                ClipToBounds = true,
+                Child = innerGrid
+            };
+
+            Canvas.SetLeft(frame, x);
+            Canvas.SetTop(frame, y);
+            PreviewCanvas.Children.Add(frame);
+        }
+
+        if (_settings.BezelGapMm > 0 && layout.Monitors.Count >= 2 && visualMode == LayoutMode.SmartPhysicalSpan)
+        {
+            RectF leftRect = layout.Monitors[0].CanvasRect;
+            RectF rightRect = layout.Monitors[1].CanvasRect;
+            double gapCenterX = originX + ((leftRect.Right + rightRect.X) * 0.5) * scale;
+            var gapPill = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(225, 9, 9, 11)),
+                BorderBrush = (Brush)FindResource("EmeraldPrimaryBrush"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 2, 6, 2),
+                Child = new TextBlock
+                {
+                    Text = $"{_settings.BezelGapMm:0} mm gap",
+                    FontSize = 10,
+                    Foreground = (Brush)FindResource("EmeraldBrightBrush")
+                }
+            };
+            gapPill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(gapPill, gapCenterX - gapPill.DesiredSize.Width * 0.5);
+            Canvas.SetTop(gapPill, Math.Max(4, originY - 12));
+            PreviewCanvas.Children.Add(gapPill);
+        }
+    }
+
+    private async Task ApplySelectionToDesktopAsync(IReadOnlyList<string> paths, bool recordHistory = true)
+    {
+        if (paths.Count == 0 || _monitors.Count == 0)
+        {
+            return;
+        }
+
+        _applyCts?.Cancel();
+        _applyCts = new CancellationTokenSource();
+        CancellationToken ct = _applyCts.Token;
+
+        try
+        {
+            if (recordHistory)
+            {
+                _rotationEngine.SelectExplicit(paths);
+            }
+
+            _previewPaths = paths.ToList();
+            _settings.LastAppliedPaths = paths.ToList();
+            SaveSettings();
+            MarkActiveAndPreviewTiles();
+
+            var req = new RenderRequest(
+                _monitors,
+                paths,
+                _settings.LayoutMode,
+                _settings.FitMode,
+                _settings.SolidBackgroundHex,
+                _settings.BezelGapMm,
+                _settings.GlobalHorizontalOffset,
+                _settings.GlobalVerticalOffset,
+                _settings.Zoom,
+                _settings.MonitorVerticalOffsetsMm,
+                _settingsService.CacheDirectory);
+
+            IReadOnlyDictionary<string, string> renderedFiles = await _renderService.RenderWallpapersAsync(req, ct);
+            if (ct.IsCancellationRequested || renderedFiles.Count == 0)
+            {
+                return;
+            }
+
+            _applier.ApplyPerMonitorWallpapers(renderedFiles);
+            ResetCountdown();
+            await RenderLivePreviewAsync();
+            UpdateCountdownAndTrayUi();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ActiveWallpaperSummaryText.Text = $"Apply failed: {ex.Message}";
+        }
+    }
+
+    private async Task AdvanceWallpaperAsync()
+    {
+        if (_rotationEngine.EligibleCount == 0)
+        {
+            return;
+        }
+
+        int count = _settings.LayoutMode == LayoutMode.PerMonitorIndependent
+            ? Math.Max(1, _monitors.Count)
+            : 1;
+        IReadOnlyList<string> next = _rotationEngine.Next(count);
+        if (next.Count > 0)
+        {
+            await ApplySelectionToDesktopAsync(next, recordHistory: false);
+        }
+    }
+
+    private async Task PreviousWallpaperAsync()
+    {
+        if (!_rotationEngine.CanGoPrevious)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> prev = _rotationEngine.Previous();
+        if (prev.Count > 0)
+        {
+            await ApplySelectionToDesktopAsync(prev, recordHistory: false);
+        }
+    }
+
+    private void TogglePause()
+    {
+        if (!_isManualPaused)
+        {
+            _remainingBeforePause = MaxZero(_nextRotationUtc - DateTime.UtcNow);
+            _isManualPaused = true;
+        }
+        else
+        {
+            _isManualPaused = false;
+            _nextRotationUtc = DateTime.UtcNow + (_remainingBeforePause > TimeSpan.FromSeconds(1)
+                ? _remainingBeforePause
+                : _settings.GetRotationInterval());
+        }
+
+        UpdateCountdownAndTrayUi();
+    }
+
+    private void ResetCountdown()
+    {
+        TimeSpan interval = _settings.GetRotationInterval();
+        _remainingBeforePause = interval;
+        _nextRotationUtc = DateTime.UtcNow + interval;
+    }
+
+    private async void RotationTickTimer_Tick(object? sender, EventArgs e)
+    {
+        PauseReason reason = RotationEngine.EvaluatePauseReason(
+            _settings,
+            _rotationEngine.EligibleCount,
+            _isManualPaused,
+            _windowsIntegration.IsFullscreenActive(),
+            _windowsIntegration.IsSessionLocked,
+            _windowsIntegration.IsOnBattery(),
+            _windowsIntegration.IsSystemSuspended);
+
+        if (reason != PauseReason.None)
+        {
+            // Keep remaining countdown frozen while paused due to fullscreen/lock/battery.
+            _nextRotationUtc = DateTime.UtcNow + _remainingBeforePause;
+            UpdateCountdownAndTrayUi(reason);
+            return;
+        }
+
+        TimeSpan remaining = _nextRotationUtc - DateTime.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            ResetCountdown();
+            await AdvanceWallpaperAsync();
+            return;
+        }
+
+        _remainingBeforePause = remaining;
+        UpdateCountdownAndTrayUi(PauseReason.None);
+    }
+
+    private void UpdateCountdownAndTrayUi()
+    {
+        PauseReason reason = RotationEngine.EvaluatePauseReason(
+            _settings,
+            _rotationEngine.EligibleCount,
+            _isManualPaused,
+            _windowsIntegration.IsFullscreenActive(),
+            _windowsIntegration.IsSessionLocked,
+            _windowsIntegration.IsOnBattery(),
+            _windowsIntegration.IsSystemSuspended);
+        UpdateCountdownAndTrayUi(reason);
+    }
+
+    private void UpdateCountdownAndTrayUi(PauseReason reason)
+    {
+        string text;
+        bool pausedVisual = reason != PauseReason.None;
+
+        switch (reason)
+        {
+            case PauseReason.Disabled:
+                text = "Timer Off";
+                break;
+            case PauseReason.EmptyPool:
+                text = "Add Images";
+                break;
+            case PauseReason.ManualPause:
+                text = "Paused";
+                break;
+            case PauseReason.FullscreenApp:
+                text = "Paused · Fullscreen";
+                break;
+            case PauseReason.WorkstationLocked:
+                text = "Paused · Locked";
+                break;
+            case PauseReason.OnBattery:
+                text = "Paused · Battery";
+                break;
+            case PauseReason.SystemSuspended:
+                text = "Paused · Sleep";
+                break;
+            default:
+                TimeSpan rem = MaxZero(_nextRotationUtc - DateTime.UtcNow);
+                text = rem.TotalHours >= 1
+                    ? $"Next in {(int)rem.TotalHours}:{rem.Minutes:D2}:{rem.Seconds:D2}"
+                    : $"Next in {rem.Minutes:D2}:{rem.Seconds:D2}";
+                break;
+        }
+
+        CountdownText.Text = text;
+        StatusDot.Fill = (Brush)FindResource(pausedVisual ? "AmberAccentBrush" : "EmeraldBrightBrush");
+        PauseButton.Content = _isManualPaused ? "▶ Resume" : "❚❚ Pause";
+        PreviousButton.IsEnabled = _rotationEngine.CanGoPrevious;
+        NextButton.IsEnabled = _rotationEngine.EligibleCount > 0;
+        ApplyButton.IsEnabled = _previewPaths.Count > 0 && _monitors.Count > 0;
+
+        string currentName = _settings.LastAppliedPaths.Count > 0
+            ? IOPath.GetFileName(_settings.LastAppliedPaths[0])
+            : "None";
+        _trayService.UpdateState(
+            $"SpanWall · {text}",
+            $"SpanWall · {text} · {currentName}",
+            _isManualPaused,
+            _settings.LayoutMode);
+    }
+
+    private static TimeSpan MaxZero(TimeSpan t) => t < TimeSpan.Zero ? TimeSpan.Zero : t;
+
+    private void UpdateFramingLabels()
+    {
+        BezelGapText.Text = $"{_settings.BezelGapMm:0} mm";
+        ZoomText.Text = $"{_settings.Zoom:0.00}×";
+        HorizontalOffsetText.Text = $"{_settings.GlobalHorizontalOffset * 100:+0;-0;0}%";
+        VerticalOffsetText.Text = $"{_settings.GlobalVerticalOffset * 100:+0;-0;0}%";
+    }
+
+    private void SaveSettings() => _settingsService.Save(_settings);
+
+    // --- Event Handlers ---
+
+    private async void ApplyButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_previewPaths.Count > 0)
+        {
+            await ApplySelectionToDesktopAsync(_previewPaths);
+        }
+    }
+
+    private async void NextButton_Click(object sender, RoutedEventArgs e) => await AdvanceWallpaperAsync();
+
+    private async void PreviousButton_Click(object sender, RoutedEventArgs e) => await PreviousWallpaperAsync();
+
+    private void PauseButton_Click(object sender, RoutedEventArgs e) => TogglePause();
+
+    private void ResetFramingButton_Click(object sender, RoutedEventArgs e)
+    {
+        _isSyncingUi = true;
+        try
+        {
+            _settings.BezelGapMm = 0;
+            _settings.Zoom = 1.0;
+            _settings.GlobalHorizontalOffset = 0;
+            _settings.GlobalVerticalOffset = 0;
+            BezelGapSlider.Value = 0;
+            ZoomSlider.Value = 1.0;
+            HorizontalOffsetSlider.Value = 0;
+            VerticalOffsetSlider.Value = 0;
+            UpdateFramingLabels();
+        }
+        finally
+        {
+            _isSyncingUi = false;
+        }
+
+        SaveSettings();
+        DrawPreviewStage();
+        SchedulePreviewAndLiveReapply();
+    }
+
+    private void LayoutModeRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+
+        if (LayoutSmartSpanRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.SmartPhysicalSpan;
+        else if (LayoutPixelSpanRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.PixelExactSpan;
+        else if (LayoutPerMonitorRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.PerMonitorIndependent;
+        else if (LayoutMirrorRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.MirrorDuplicate;
+
+        SaveSettings();
+        DrawPreviewStage();
+        SchedulePreviewAndLiveReapply();
+    }
+
+    private void FitModeRadio_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+
+        if (FitFillRadio.IsChecked == true) _settings.FitMode = FitMode.FillCrop;
+        else if (FitBlurRadio.IsChecked == true) _settings.FitMode = FitMode.FitBlurBackdrop;
+        else if (FitSolidRadio.IsChecked == true) _settings.FitMode = FitMode.FitSolidColor;
+
+        SaveSettings();
+        SchedulePreviewAndLiveReapply();
+    }
+
+    private void FramingSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_isSyncingUi) return;
+
+        _settings.BezelGapMm = BezelGapSlider.Value;
+        _settings.Zoom = ZoomSlider.Value;
+        _settings.GlobalHorizontalOffset = HorizontalOffsetSlider.Value;
+        _settings.GlobalVerticalOffset = VerticalOffsetSlider.Value;
+        UpdateFramingLabels();
+        SaveSettings();
+        DrawPreviewStage();
+        SchedulePreviewAndLiveReapply();
+    }
+
+    private void MonitorOffsetSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_isSyncingUi) return;
+
+        foreach (MonitorCalibrationItem item in _calibrationItems)
+        {
+            _settings.MonitorVerticalOffsetsMm[item.DevicePath] = item.VerticalOffsetMm;
+        }
+        SaveSettings();
+        DrawPreviewStage();
+        SchedulePreviewAndLiveReapply();
+    }
+
+    private void SchedulePreviewAndLiveReapply()
+    {
+        _previewDebounceTimer.Stop();
+        _previewDebounceTimer.Start();
+
+        if (_settings.LastAppliedPaths.Count > 0 &&
+            _previewPaths.SequenceEqual(_settings.LastAppliedPaths, StringComparer.OrdinalIgnoreCase))
+        {
+            _hasUnappliedPreviewEdits = true;
+            _reapplyDebounceTimer.Stop();
+            _reapplyDebounceTimer.Start();
+        }
+    }
+
+    private void PreviewCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => DrawPreviewStage();
+
+    private async void AddFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select Wallpaper Folder(s)",
+            Multiselect = true
+        };
+
+        if (dialog.ShowDialog(this) == true && dialog.FolderNames.Length > 0)
+        {
+            await AddFoldersAndScanAsync(dialog.FolderNames);
+        }
+    }
+
+    private async void CreateSamplesButton_Click(object sender, RoutedEventArgs e)
+    {
+        CreateSamplesButton.IsEnabled = false;
+        try
+        {
+            IReadOnlyList<string> samples = await ImageRenderService.GenerateSamplePanoramasAsync(_settingsService.SamplesDirectory);
+            await AddFoldersAndScanAsync(new[] { _settingsService.SamplesDirectory });
+
+            if (samples.Count > 0)
+            {
+                _previewPaths = new List<string> { samples[0] };
+                MarkActiveAndPreviewTiles();
+                await RenderLivePreviewAsync();
+            }
+        }
+        finally
+        {
+            CreateSamplesButton.IsEnabled = true;
+        }
+    }
+
+    private async Task AddFoldersAndScanAsync(IEnumerable<string> folders)
+    {
+        bool changed = false;
+        foreach (string folder in folders)
+        {
+            if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder) &&
+                !_settings.Folders.Contains(folder, StringComparer.OrdinalIgnoreCase))
+            {
+                _settings.Folders.Add(folder);
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            SaveSettings();
+        }
+        await InitializeLibraryAsync(isStartup: false);
+    }
+
+    private async void RemoveFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string path })
+        {
+            _settings.Folders.RemoveAll(f => f.Equals(path, StringComparison.OrdinalIgnoreCase));
+            SaveSettings();
+            await InitializeLibraryAsync(isStartup: false);
+        }
+    }
+
+    private async void RescanButton_Click(object sender, RoutedEventArgs e) => await InitializeLibraryAsync(isStartup: false);
+
+    private void LibraryFilter_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        ApplyLibraryFilter();
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        ApplyLibraryFilter();
+    }
+
+    private async void ThumbnailTile_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: WallpaperTileItem tile } && tile.Thumbnail is null)
+        {
+            BitmapImage? thumb = await _thumbService.GetThumbnailAsync(tile.FilePath, tile.LastWriteUtc);
+            if (thumb is not null)
+            {
+                tile.Thumbnail = thumb;
+            }
+        }
+    }
+
+    private async void LibraryListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (LibraryListBox.SelectedItem is WallpaperTileItem tile)
+        {
+            _previewPaths = new List<string> { tile.FilePath };
+            MarkActiveAndPreviewTiles();
+            await RenderLivePreviewAsync();
+            UpdateCountdownAndTrayUi();
+        }
+    }
+
+    private async void LibraryListBox_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (LibraryListBox.SelectedItem is WallpaperTileItem tile)
+        {
+            await ApplySelectionToDesktopAsync(new[] { tile.FilePath });
+        }
+    }
+
+    private void TileFavoriteButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { Tag: WallpaperTileItem tile })
+        {
+            ToggleTileFavorite(tile);
+        }
+    }
+
+    private void TileExcludeButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is Button { Tag: WallpaperTileItem tile })
+        {
+            ExcludeTile(tile);
+        }
+    }
+
+    private async void TileContextApply_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextTile(sender) is WallpaperTileItem tile)
+        {
+            await ApplySelectionToDesktopAsync(new[] { tile.FilePath });
+        }
+    }
+
+    private void TileContextFavorite_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextTile(sender) is WallpaperTileItem tile)
+        {
+            ToggleTileFavorite(tile);
+        }
+    }
+
+    private void TileContextExclude_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextTile(sender) is WallpaperTileItem tile)
+        {
+            ExcludeTile(tile);
+        }
+    }
+
+    private void TileContextReveal_Click(object sender, RoutedEventArgs e)
+    {
+        if (GetContextTile(sender) is WallpaperTileItem tile && File.Exists(tile.FilePath))
+        {
+            try { Process.Start("explorer.exe", $"/select,\"{tile.FilePath}\""); } catch { }
+        }
+    }
+
+    private static WallpaperTileItem? GetContextTile(object sender)
+    {
+        if (sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement fe } })
+        {
+            return fe.DataContext as WallpaperTileItem;
+        }
+        return null;
+    }
+
+    private void ToggleTileFavorite(WallpaperTileItem tile)
+    {
+        bool next = !tile.IsFavorite;
+        tile.IsFavorite = next;
+        if (next) _settings.FavoritePaths.Add(tile.FilePath);
+        else _settings.FavoritePaths.Remove(tile.FilePath);
+
+        SaveSettings();
+        UpdateRotationPool();
+        ApplyLibraryFilter();
+    }
+
+    private void ExcludeTile(WallpaperTileItem tile)
+    {
+        tile.Source.IsExcluded = true;
+        _settings.ExcludedPaths.Add(tile.FilePath);
+        SaveSettings();
+        UpdateRotationPool();
+        RebuildFolderChips();
+        ApplyLibraryFilter();
+    }
+
+    private void UpdateRotationPool()
+    {
+        _rotationEngine.UpdateLibrary(
+            _allTiles.Select(t => t.Source).ToList(),
+            _settings.SortOrder,
+            _settings.FavoritesOnly,
+            _settings.ExcludedPaths,
+            _settings.FavoritePaths);
+        UpdateCountdownAndTrayUi();
+    }
+
+    private void IntervalPreset_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string raw })
+        {
+            string[] parts = raw.Split(':');
+            if (parts.Length == 2 && int.TryParse(parts[0], out int val) && Enum.TryParse<IntervalUnit>(parts[1], out IntervalUnit unit))
+            {
+                _isSyncingUi = true;
+                _settings.IntervalValue = val;
+                _settings.IntervalUnit = unit;
+                IntervalValueBox.Text = val.ToString();
+                SelectComboTag(IntervalUnitCombo, unit.ToString());
+                _isSyncingUi = false;
+
+                SaveSettings();
+                ResetCountdown();
+                UpdateCountdownAndTrayUi();
+            }
+        }
+    }
+
+    private void IntervalValueBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            CommitIntervalFromBox();
+        }
+    }
+
+    private void IntervalValueBox_Changed(object sender, RoutedEventArgs e) => CommitIntervalFromBox();
+
+    private void CommitIntervalFromBox()
+    {
+        if (_isSyncingUi) return;
+
+        if (int.TryParse(IntervalValueBox.Text, out int val) && val >= 1)
+        {
+            _settings.IntervalValue = val;
+            SaveSettings();
+            ResetCountdown();
+            UpdateCountdownAndTrayUi();
+        }
+        else
+        {
+            IntervalValueBox.Text = _settings.IntervalValue.ToString();
+        }
+    }
+
+    private void IntervalCombo_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+
+        if (IntervalUnitCombo.SelectedItem is ComboBoxItem { Tag: string tag } &&
+            Enum.TryParse<IntervalUnit>(tag, out IntervalUnit unit))
+        {
+            _settings.IntervalUnit = unit;
+            SaveSettings();
+            ResetCountdown();
+            UpdateCountdownAndTrayUi();
+        }
+    }
+
+    private void SortOrderCombo_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+
+        if (SortOrderCombo.SelectedItem is ComboBoxItem { Tag: string tag } &&
+            Enum.TryParse<SortOrder>(tag, out SortOrder order))
+        {
+            _settings.SortOrder = order;
+            SaveSettings();
+            UpdateRotationPool();
+            ApplyLibraryFilter();
+        }
+    }
+
+    private void SettingsCheckChanged(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+
+        _settings.RotationEnabled = RotationEnabledCheck.IsChecked == true;
+        _settings.FavoritesOnly = FavoritesOnlyCheck.IsChecked == true;
+        _settings.ChangeOnStartup = ChangeOnStartupCheck.IsChecked == true;
+        _settings.StartWithWindows = StartWithWindowsCheck.IsChecked == true;
+        _settings.MinimizeToTrayOnClose = MinimizeToTrayCheck.IsChecked == true;
+        _settings.PauseWhenFullscreen = PauseFullscreenCheck.IsChecked == true;
+        _settings.PauseWhenLocked = PauseLockedCheck.IsChecked == true;
+        _settings.PauseOnBattery = PauseBatteryCheck.IsChecked == true;
+        _settings.ReapplyOnDisplayChange = ReapplyDisplayCheck.IsChecked == true;
+
+        WindowsIntegrationService.SetStartupEnabled(_settings.StartWithWindows);
+        SaveSettings();
+        UpdateRotationPool();
+    }
+
+    private async void IncludeSubfolders_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+        _settings.IncludeSubfolders = IncludeSubfoldersCheck.IsChecked == true;
+        SaveSettings();
+        await InitializeLibraryAsync(isStartup: false);
+    }
+
+    private void HotkeysCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi) return;
+        _settings.EnableGlobalHotkeys = GlobalHotkeysCheck.IsChecked == true;
+        SaveSettings();
+
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        _windowsIntegration.AttachWindowHotkeys(hwnd, _settings.EnableGlobalHotkeys);
+    }
+
+    private async void RefreshDisplaysButton_Click(object sender, RoutedEventArgs e)
+    {
+        RefreshDisplays();
+        await RenderLivePreviewAsync();
+    }
+
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private async void Window_Drop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop) ||
+            e.Data.GetData(DataFormats.FileDrop) is not string[] paths)
+        {
+            return;
+        }
+
+        var foldersToAdd = new List<string>();
+        string? directFile = null;
+
+        foreach (string p in paths)
+        {
+            if (Directory.Exists(p))
+            {
+                foldersToAdd.Add(p);
+            }
+            else if (File.Exists(p) && LibraryService.SupportedExtensions.Contains(IOPath.GetExtension(p)))
+            {
+                directFile ??= p;
+                string? parent = IOPath.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    foldersToAdd.Add(parent);
+                }
+            }
+        }
+
+        await AddFoldersAndScanAsync(foldersToAdd);
+
+        if (directFile is not null)
+        {
+            _previewPaths = new List<string> { directFile };
+            MarkActiveAndPreviewTiles();
+            await RenderLivePreviewAsync();
+        }
+    }
+
+    private void RevealCurrentWallpaperInExplorer()
+    {
+        string? path = _settings.LastAppliedPaths.FirstOrDefault(File.Exists)
+            ?? _previewPaths.FirstOrDefault(File.Exists);
+        if (!string.IsNullOrEmpty(path))
+        {
+            try { Process.Start("explorer.exe", $"/select,\"{path}\""); } catch { }
+        }
+    }
+
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (!_isExiting && _settings.MinimizeToTrayOnClose)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+
+        CleanupAndShutdown();
+    }
+
+    private void ExitApplication()
+    {
+        _isExiting = true;
+        CleanupAndShutdown();
+        Application.Current.Shutdown();
+    }
+
+    private void CleanupAndShutdown()
+    {
+        _rotationTickTimer.Stop();
+        _previewDebounceTimer.Stop();
+        _reapplyDebounceTimer.Stop();
+        _previewCts?.Cancel();
+        _applyCts?.Cancel();
+        _windowsIntegration.Dispose();
+        _libraryService.Dispose();
+        _trayService.Dispose();
+    }
+}
