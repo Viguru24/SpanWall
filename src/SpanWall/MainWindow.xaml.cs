@@ -49,7 +49,7 @@ public partial class MainWindow : Window
     private DateTime _nextRotationUtc;
     private TimeSpan _remainingBeforePause;
     private bool _isManualPaused;
-    private bool _isSyncingUi;
+    private bool _isSyncingUi = true;
     private bool _isExiting;
     private bool _hasUnappliedPreviewEdits;
 
@@ -924,7 +924,7 @@ public partial class MainWindow : Window
 
     private void LayoutModeRadio_Checked(object sender, RoutedEventArgs e)
     {
-        if (_isSyncingUi) return;
+        if (_isSyncingUi || !IsInitialized) return;
 
         if (LayoutSmartSpanRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.SmartPhysicalSpan;
         else if (LayoutPixelSpanRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.PixelExactSpan;
@@ -938,7 +938,7 @@ public partial class MainWindow : Window
 
     private void FitModeRadio_Checked(object sender, RoutedEventArgs e)
     {
-        if (_isSyncingUi) return;
+        if (_isSyncingUi || !IsInitialized) return;
 
         if (FitFillRadio.IsChecked == true) _settings.FitMode = FitMode.FillCrop;
         else if (FitBlurRadio.IsChecked == true) _settings.FitMode = FitMode.FitBlurBackdrop;
@@ -950,7 +950,7 @@ public partial class MainWindow : Window
 
     private void FramingSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_isSyncingUi) return;
+        if (_isSyncingUi || !IsInitialized) return;
 
         _settings.BezelGapMm = BezelGapSlider.Value;
         _settings.Zoom = ZoomSlider.Value;
@@ -964,12 +964,20 @@ public partial class MainWindow : Window
 
     private void MonitorOffsetSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_isSyncingUi) return;
+        if (_isSyncingUi || !IsInitialized) return;
 
+        bool changed = false;
         foreach (MonitorCalibrationItem item in _calibrationItems)
         {
-            _settings.MonitorVerticalOffsetsMm[item.DevicePath] = item.VerticalOffsetMm;
+            _settings.MonitorVerticalOffsetsMm.TryGetValue(item.DevicePath, out double prev);
+            if (Math.Abs(prev - item.VerticalOffsetMm) > 0.05)
+            {
+                _settings.MonitorVerticalOffsetsMm[item.DevicePath] = item.VerticalOffsetMm;
+                changed = true;
+            }
         }
+
+        if (!changed) return;
         SaveSettings();
         DrawPreviewStage();
         SchedulePreviewAndLiveReapply();
