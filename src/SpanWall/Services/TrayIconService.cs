@@ -35,14 +35,14 @@ public sealed class TrayIconService : IDisposable
         {
             Renderer = new LightBlueGoldToolStripRenderer(),
             BackColor = Drawing.Color.White,
-            ForeColor = Drawing.Color.FromArgb(15, 23, 42),
+            ForeColor = Drawing.Color.FromArgb(24, 24, 27),
             ShowImageMargin = true
         };
 
-        _statusItem = new Forms.ToolStripMenuItem("Wallpaper · Ready")
+        _statusItem = new Forms.ToolStripMenuItem("SpanWall · Ready")
         {
             Enabled = false,
-            ForeColor = Drawing.Color.FromArgb(29, 78, 216)
+            ForeColor = Drawing.Color.FromArgb(30, 64, 175)
         };
         menu.Items.Add(_statusItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -126,11 +126,16 @@ public sealed class TrayIconService : IDisposable
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Drawing.Color.Transparent);
 
-            using var bgBrush = new Drawing.SolidBrush(Drawing.Color.White);
-            using var borderPen = new Drawing.Pen(Drawing.Color.FromArgb(37, 99, 235), 1.8f);
-            using var royalBlue = new Drawing.SolidBrush(Drawing.Color.FromArgb(29, 78, 216));
-            using var skyBlue = new Drawing.SolidBrush(Drawing.Color.FromArgb(59, 130, 246));
-            using var goldBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(245, 158, 11));
+            using var bgBrush = new LinearGradientBrush(
+                new Drawing.RectangleF(1.5f, 1.5f, 29f, 29f),
+                Drawing.Color.FromArgb(37, 99, 235),
+                Drawing.Color.FromArgb(30, 58, 138),
+                45f);
+            using var borderPen = new Drawing.Pen(Drawing.Color.FromArgb(212, 175, 55), 2.0f);
+            using var whitePen = new Drawing.Pen(Drawing.Color.White, 1.4f);
+            using var screenLeft = new Drawing.SolidBrush(Drawing.Color.FromArgb(30, 64, 175));
+            using var screenRight = new Drawing.SolidBrush(Drawing.Color.FromArgb(59, 130, 246));
+            using var goldBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(212, 175, 55));
 
             using (GraphicsPath path = CreateRoundedRect(new Drawing.RectangleF(1.5f, 1.5f, 29f, 29f), 7f))
             {
@@ -138,10 +143,19 @@ public sealed class TrayIconService : IDisposable
                 g.DrawPath(borderPen, path);
             }
 
-            g.FillRectangle(royalBlue, 5, 9, 10, 14);
-            g.FillRectangle(skyBlue, 17, 9, 10, 14);
-            g.FillEllipse(goldBrush, 20.5f, 11f, 3.5f, 3.5f);
-            g.FillRectangle(goldBrush, 5, 18.5f, 22, 2.2f);
+            g.FillRectangle(screenLeft, 5, 9, 10, 12);
+            g.DrawRectangle(whitePen, 5, 9, 10, 12);
+            g.FillRectangle(screenRight, 17, 9, 10, 12);
+            g.DrawRectangle(whitePen, 17, 9, 10, 12);
+            g.FillEllipse(goldBrush, 20.5f, 11f, 3.8f, 3.8f);
+            g.FillPolygon(goldBrush, new[]
+            {
+                new Drawing.PointF(5.5f, 20.5f),
+                new Drawing.PointF(12f, 14.5f),
+                new Drawing.PointF(17f, 17.5f),
+                new Drawing.PointF(21.5f, 14f),
+                new Drawing.PointF(26.5f, 20.5f)
+            });
         }
 
         IntPtr hIcon = bmp.GetHicon();
@@ -178,8 +192,8 @@ public sealed class TrayIconService : IDisposable
         protected override void OnRenderItemText(Forms.ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = e.Item.Enabled
-                ? Drawing.Color.FromArgb(15, 23, 42)
-                : Drawing.Color.FromArgb(29, 78, 216);
+                ? Drawing.Color.FromArgb(24, 24, 27)
+                : Drawing.Color.FromArgb(30, 64, 175);
             base.OnRenderItemText(e);
         }
     }
@@ -188,9 +202,9 @@ public sealed class TrayIconService : IDisposable
     {
         private static readonly Drawing.Color Bg = Drawing.Color.White;
         private static readonly Drawing.Color Hover = Drawing.Color.FromArgb(239, 246, 255);
-        private static readonly Drawing.Color Border = Drawing.Color.FromArgb(203, 213, 225);
+        private static readonly Drawing.Color Border = Drawing.Color.FromArgb(216, 226, 238);
         private static readonly Drawing.Color Blue = Drawing.Color.FromArgb(37, 99, 235);
-        private static readonly Drawing.Color GoldTint = Drawing.Color.FromArgb(254, 243, 199);
+        private static readonly Drawing.Color GoldTint = Drawing.Color.FromArgb(253, 248, 230);
 
         public override Drawing.Color ToolStripDropDownBackground => Bg;
         public override Drawing.Color ImageMarginGradientBegin => Bg;

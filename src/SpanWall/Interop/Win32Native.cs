@@ -125,7 +125,7 @@ public static class Win32Native
     public static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
 
     /// <summary>
-    /// Applies a clean Windows 11 ice-white &amp; royal-blue title bar (#F3F6FB caption, #0F172A text).
+    /// Applies a clean Windows 11 porcelain-white title bar (#F7F9FC caption, #18181B ink text).
     /// </summary>
     public static void ApplyLightStudioTitleBar(IntPtr hwnd)
     {
@@ -139,12 +139,12 @@ public static class Win32Native
             int darkMode = 0;
             _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
 
-            // COLORREF is 0x00BBGGRR -> #F3F6FB => R=F3, G=F6, B=FB => 0x00FBF6F3
-            int captionColorRef = 0x00FBF6F3;
+            // COLORREF is 0x00BBGGRR -> #F7F9FC => R=F7, G=F9, B=FC => 0x00FCF9F7
+            int captionColorRef = 0x00FCF9F7;
             _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColorRef, sizeof(int));
 
-            // Text #0F172A => R=0F, G=17, B=2A => 0x002A170F
-            int textColorRef = 0x002A170F;
+            // Text #18181B => R=18, G=18, B=1B => 0x001B1818
+            int textColorRef = 0x001B1818;
             _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, ref textColorRef, sizeof(int));
         }
         catch

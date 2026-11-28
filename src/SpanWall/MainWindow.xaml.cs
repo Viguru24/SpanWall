@@ -611,15 +611,15 @@ public partial class MainWindow : Window
         double originX = (cw - totalDrawW) * 0.5;
         double originY = (ch - totalDrawH) * 0.5;
 
-        // Clean gold horizon alignment guide across both screens
+        // Clean metallic gold horizon alignment guide across both screens
         var guideLine = new Line
         {
             X1 = Math.Max(12, originX - 10),
             X2 = Math.Min(cw - 12, originX + totalDrawW + 10),
             Y1 = ch * 0.5,
             Y2 = ch * 0.5,
-            Stroke = new SolidColorBrush(Color.FromArgb(95, 217, 119, 6)),
-            StrokeThickness = 1,
+            Stroke = new SolidColorBrush(Color.FromArgb(140, 212, 175, 55)),
+            StrokeThickness = 1.2,
             StrokeDashArray = new DoubleCollection { 4, 4 }
         };
         PreviewCanvas.Children.Add(guideLine);
@@ -989,7 +989,7 @@ public partial class MainWindow : Window
         }
 
         CountdownText.Text = text;
-        StatusDot.Fill = (Brush)FindResource(pausedVisual ? "GoldBrightBrush" : "EmeraldBrightBrush");
+        StatusDot.Fill = (Brush)FindResource(pausedVisual ? "GoldBrightBrush" : "GoldChampagneBrush");
         PauseButton.Content = _isManualPaused ? "▶ Resume" : "❚❚ Pause";
         PreviousButton.IsEnabled = _rotationEngine.CanGoPrevious;
         NextButton.IsEnabled = _rotationEngine.EligibleCount > 0;
