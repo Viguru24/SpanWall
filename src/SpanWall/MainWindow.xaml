@@ -191,20 +191,46 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Border Width="3" Height="13" CornerRadius="1.5" Background="{StaticResource GoldBrightBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                                <TextBlock Text="LIVE MULTI-MONITOR PREVIEW"
-                                           FontSize="10.5"
-                                           FontWeight="Bold"
-                                           Foreground="{StaticResource EmeraldPrimaryBrush}" />
+                            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Width="3" Height="13" CornerRadius="1.5" Background="{StaticResource GoldBrightBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
+                                    <TextBlock Text="LIVE MULTI-MONITOR PREVIEW"
+                                               FontSize="10.5"
+                                               FontWeight="Bold"
+                                               Foreground="{StaticResource EmeraldPrimaryBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+
+                                <StackPanel x:Name="TargetMonitorSelectorPanel"
+                                            Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            VerticalAlignment="Center"
+                                            Margin="12,0,0,0" />
+
                                 <TextBlock x:Name="PreviewSourceLabel"
+                                           Grid.Column="2"
                                            Text=""
                                            FontSize="11.5"
                                            Foreground="{StaticResource TextSecondaryBrush}"
-                                           Margin="12,0,0,0" />
-                            </StackPanel>
+                                           TextTrimming="CharacterEllipsis"
+                                           VerticalAlignment="Center"
+                                           Margin="10,0,0,0" />
+                            </Grid>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <Button x:Name="SwapMonitorsButton"
+                                        Style="{StaticResource PresetButtonStyle}"
+                                        Content="⇄ Swap"
+                                        ToolTip="Swap wallpapers between displays"
+                                        Click="SwapMonitorsButton_Click"
+                                        Margin="0,0,6,0"
+                                        Visibility="Collapsed" />
                                 <Button Style="{StaticResource PresetButtonStyle}"
                                         Content="Reset Framing"
                                         Click="ResetFramingButton_Click" />
@@ -449,7 +475,8 @@
                                                 Background="#FFFFFF"
                                                 BorderThickness="1.5"
                                                 Cursor="Hand"
-                                                Loaded="ThumbnailTile_Loaded">
+                                                Loaded="ThumbnailTile_Loaded"
+                                                ContextMenuOpening="TileBorder_ContextMenuOpening">
                                             <Border.Style>
                                                 <Style TargetType="Border">
                                                     <Setter Property="BorderBrush" Value="{StaticResource ObsidianBorderBrush}" />
@@ -523,7 +550,18 @@
                                                                 CornerRadius="4"
                                                                 Background="{StaticResource EmeraldPrimaryBrush}"
                                                                 Visibility="{Binding IsActive, Converter={StaticResource BoolToVis}}">
-                                                            <TextBlock Text="ACTIVE" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                                                            <TextBlock Text="{Binding ActiveBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
+                                                        </Border>
+
+                                                        <!-- Staged Preview Target Badge -->
+                                                        <Border HorizontalAlignment="Right"
+                                                                VerticalAlignment="Bottom"
+                                                                Margin="6"
+                                                                Padding="6,2"
+                                                                CornerRadius="4"
+                                                                Background="{StaticResource GoldBrightBrush}"
+                                                                Visibility="{Binding HasPreviewBadge, Converter={StaticResource BoolToVis}}">
+                                                            <TextBlock Text="{Binding PreviewBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="#FFFFFF" />
                                                         </Border>
 
                                                         <!-- Quick Star / Exclude Actions -->

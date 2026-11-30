@@ -21,6 +21,8 @@ public sealed class WallpaperTileItem : INotifyPropertyChanged
     private bool _isFavorite;
     private bool _isActive;
     private bool _isSelectedForPreview;
+    private string _activeBadgeText = "ACTIVE";
+    private string _previewBadgeText = string.Empty;
 
     public required WallpaperItem Source { get; init; }
     public string FilePath => Source.FilePath;
@@ -53,6 +55,35 @@ public sealed class WallpaperTileItem : INotifyPropertyChanged
         get => _isSelectedForPreview;
         set { _isSelectedForPreview = value; OnPropertyChanged(); }
     }
+
+    public string ActiveBadgeText
+    {
+        get => _activeBadgeText;
+        set
+        {
+            if (_activeBadgeText != value)
+            {
+                _activeBadgeText = value;
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string PreviewBadgeText
+    {
+        get => _previewBadgeText;
+        set
+        {
+            if (_previewBadgeText != value)
+            {
+                _previewBadgeText = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(HasPreviewBadge));
+            }
+        }
+    }
+
+    public bool HasPreviewBadge => !string.IsNullOrEmpty(_previewBadgeText);
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

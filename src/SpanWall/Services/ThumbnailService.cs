@@ -23,6 +23,21 @@ public sealed class ThumbnailService
     {
         _thumbsDirectory = thumbsDirectory;
         Directory.CreateDirectory(_thumbsDirectory);
+        CleanupOrphanTempFiles();
+    }
+
+    private void CleanupOrphanTempFiles()
+    {
+        try
+        {
+            foreach (string tmp in Directory.EnumerateFiles(_thumbsDirectory, "*.tmp.jpg"))
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+        catch
+        {
+        }
     }
 
     public string GetOrCreateVideoFramePath(string videoPath, DateTime lastWriteUtc)
@@ -106,13 +121,19 @@ public sealed class ThumbnailService
 
     private static bool TryExtractVideoFrameWithFfmpeg(string videoPath, string outJpgPath, int maxWidth)
     {
+        return RunFfmpegExtract(videoPath, outJpgPath, maxWidth, "00:00:00.500")
+            || RunFfmpegExtract(videoPath, outJpgPath, maxWidth, "00:00:00");
+    }
+
+    private static bool RunFfmpegExtract(string videoPath, string outJpgPath, int maxWidth, string seekTimestamp)
+    {
+        string tmp = $"{outJpgPath}.{Guid.NewGuid():N}.tmp.jpg";
         try
         {
-            string tmp = outJpgPath + ".tmp.jpg";
             var psi = new ProcessStartInfo
             {
                 FileName = "ffmpeg",
-                Arguments = $"-y -ss 00:00:00.500 -i \"{videoPath}\" -frames:v 1 -vf \"scale='min({maxWidth},iw)':-2\" -q:v 4 \"{tmp}\"",
+                Arguments = $"-nostdin -loglevel error -y -ss {seekTimestamp} -i \"{videoPath}\" -frames:v 1 -vf \"scale='min({maxWidth},iw)':-2\" -q:v 4 \"{tmp}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
@@ -125,9 +146,15 @@ public sealed class ThumbnailService
                 return false;
             }
 
-            if (!proc.WaitForExit(4500))
+            // Drain stdout/stderr asynchronously so ffmpeg never deadlocks on full 4 KB OS pipe buffers.
+            proc.OutputDataReceived += (_, _) => { };
+            proc.ErrorDataReceived += (_, _) => { };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            if (!proc.WaitForExit(8000))
             {
-                try { proc.Kill(); } catch { }
+                try { proc.Kill(entireProcessTree: true); } catch { }
                 return false;
             }
 
@@ -139,6 +166,13 @@ public sealed class ThumbnailService
         }
         catch
         {
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+            {
+                try { File.Delete(tmp); } catch { }
+            }
         }
         return false;
     }
@@ -173,7 +207,8 @@ public sealed class ThumbnailService
 
     private string GetCachePath(string mediaPath, DateTime lastWriteUtc, int maxSize)
     {
-        string raw = $"{mediaPath.ToLowerInvariant()}|{lastWriteUtc.Ticks}|{maxSize}";
+        string versionTag = WallpaperItem.IsVideoPath(mediaPath) ? "|vid_v2" : string.Empty;
+        string raw = $"{mediaPath.ToLowerInvariant()}|{lastWriteUtc.Ticks}|{maxSize}{versionTag}";
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
         return Path.Combine(_thumbsDirectory, Convert.ToHexString(hash)[..24] + ".jpg");
     }

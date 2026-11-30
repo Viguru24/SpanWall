@@ -51,8 +51,10 @@ public partial class MainWindow : Window
     private TimeSpan _remainingBeforePause;
     private bool _isManualPaused;
     private bool _isSyncingUi = true;
+    private bool _isUpdatingSelectionFromCode;
     private bool _isExiting;
     private bool _hasUnappliedPreviewEdits;
+    private int _selectedMonitorIndex;
 
     public MainWindow(
         SettingsService settingsService,
@@ -261,6 +263,8 @@ public partial class MainWindow : Window
         {
             _isSyncingUi = false;
         }
+
+        RefreshTargetMonitorPills();
     }
 
     private static void SelectComboTag(ComboBox combo, string tag)
@@ -296,15 +300,18 @@ public partial class MainWindow : Window
 
         if (_monitors.Count == 0)
         {
+            _selectedMonitorIndex = 0;
             MonitorSummaryText.Text = "No active monitors detected";
         }
         else
         {
+            _selectedMonitorIndex = Math.Clamp(_selectedMonitorIndex, 0, _monitors.Count - 1);
             string summary = $"{_monitors.Count} Display{(_monitors.Count == 1 ? "" : "s")} · " +
                              string.Join(" + ", _monitors.Select(m => $"{m.FriendlyName} ({m.ResolutionLabel})"));
             MonitorSummaryText.Text = summary;
         }
 
+        RefreshTargetMonitorPills();
         DrawPreviewStage();
     }
 
@@ -366,13 +373,18 @@ public partial class MainWindow : Window
             // Re-attach live video layer if the user's last active wallpaper was a video.
             if (isStartup && _previewPaths.Any(WallpaperItem.IsVideoPath) && _monitors.Count > 0)
             {
+                LayoutMode effectiveStartup = ImageRenderService.ResolveEffectiveLayoutMode(
+                    _settings.LayoutMode,
+                    _previewPaths[0],
+                    _monitors.Count);
                 _videoHostService.ApplyVideoLayout(
                     _monitors,
                     _previewPaths,
-                    _settings.LayoutMode,
+                    effectiveStartup,
                     _settings.FitMode,
                     _settings.MuteVideoAudio,
-                    _settings.VideoVolume);
+                    _settings.VideoVolume,
+                    _settings.SolidBackgroundHex);
             }
             await RenderLivePreviewAsync();
         }
@@ -380,37 +392,145 @@ public partial class MainWindow : Window
         UpdateCountdownAndTrayUi();
     }
 
-    private List<string> BuildSelectionForSinglePick(string chosenPath)
+    private IEnumerable<string> GetEligibleLibraryPaths() =>
+        _allTiles
+            .Where(t => !_settings.ExcludedPaths.Contains(t.FilePath))
+            .Select(t => t.FilePath);
+
+    private List<string> BuildSelectionForSinglePick(string chosenPath, int? monitorIndexOverride = null)
     {
         LayoutMode effective = ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, chosenPath, _monitors.Count);
-        if (effective != LayoutMode.PerMonitorIndependent || _monitors.Count <= 1)
+        if (!monitorIndexOverride.HasValue && (effective != LayoutMode.PerMonitorIndependent || _monitors.Count <= 1))
         {
             return new List<string> { chosenPath };
         }
 
-        var result = new List<string> { chosenPath };
-        // Keep existing secondary monitor wallpaper if distinct, otherwise pair with another eligible item.
-        string? existingSecond = _previewPaths.Skip(1).FirstOrDefault(p =>
-            File.Exists(p) && !p.Equals(chosenPath, StringComparison.OrdinalIgnoreCase));
+        int targetIndex = monitorIndexOverride ?? _selectedMonitorIndex;
+        return MonitorSelectionHelper.BuildPerMonitorSelection(
+            _previewPaths,
+            chosenPath,
+            targetIndex,
+            _monitors.Count,
+            GetEligibleLibraryPaths());
+    }
 
-        if (!string.IsNullOrEmpty(existingSecond))
+    private void RefreshTargetMonitorPills()
+    {
+        TargetMonitorSelectorPanel.Children.Clear();
+
+        if (_monitors.Count <= 1)
         {
-            result.Add(existingSecond);
+            TargetMonitorSelectorPanel.Visibility = Visibility.Collapsed;
+            SwapMonitorsButton.Visibility = Visibility.Collapsed;
+            return;
         }
-        else
+
+        _selectedMonitorIndex = Math.Clamp(_selectedMonitorIndex, 0, _monitors.Count - 1);
+        TargetMonitorSelectorPanel.Visibility = Visibility.Visible;
+
+        TargetMonitorSelectorPanel.Children.Add(new TextBlock
         {
-            string? fallbackSecond = _allTiles
-                .Where(t => !_settings.ExcludedPaths.Contains(t.FilePath) &&
-                            !t.FilePath.Equals(chosenPath, StringComparison.OrdinalIgnoreCase))
-                .Select(t => t.FilePath)
-                .FirstOrDefault();
-            if (!string.IsNullOrEmpty(fallbackSecond))
+            Text = "ASSIGN TO:",
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            Foreground = (Brush)FindResource("TextMutedBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 6, 0)
+        });
+
+        var pillStyle = (Style)FindResource("PillRadioStyle");
+        for (int i = 0; i < _monitors.Count; i++)
+        {
+            MonitorInfo mon = _monitors[i];
+            int capturedIdx = i;
+            var rb = new RadioButton
             {
-                result.Add(fallbackSecond);
+                GroupName = "TargetMonitorGroup",
+                Style = pillStyle,
+                Content = $"Display {mon.Index + 1}",
+                IsChecked = i == _selectedMonitorIndex,
+                Padding = new Thickness(8, 3, 8, 3),
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 4, 0),
+                ToolTip = $"Target Display {mon.Index + 1} · {mon.FriendlyName} ({mon.ResolutionLabel}) — then click any wallpaper below"
+            };
+            rb.Click += (_, _) =>
+            {
+                if (!_isSyncingUi)
+                {
+                    SelectTargetMonitor(capturedIdx, autoSwitchToPerMonitor: true);
+                }
+            };
+            TargetMonitorSelectorPanel.Children.Add(rb);
+        }
+
+        SwapMonitorsButton.Visibility =
+            _settings.LayoutMode is LayoutMode.PerMonitorIndependent or LayoutMode.AutoSmart
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+    }
+
+    private async void SelectTargetMonitor(int monitorIndex, bool autoSwitchToPerMonitor)
+    {
+        if (_monitors.Count == 0)
+        {
+            return;
+        }
+
+        int clamped = Math.Clamp(monitorIndex, 0, _monitors.Count - 1);
+        bool targetChanged = _selectedMonitorIndex != clamped;
+        _selectedMonitorIndex = clamped;
+
+        bool layoutSwitched = false;
+        if (autoSwitchToPerMonitor && _monitors.Count > 1)
+        {
+            bool currentlySpanning = _settings.LayoutMode is LayoutMode.SmartPhysicalSpan or LayoutMode.PixelExactSpan or LayoutMode.MirrorDuplicate;
+            if (!currentlySpanning && _settings.LayoutMode == LayoutMode.AutoSmart && _previewPaths.Count > 0)
+            {
+                currentlySpanning = ImageRenderService.ResolveEffectiveLayoutMode(
+                    _settings.LayoutMode,
+                    _previewPaths[0],
+                    _monitors.Count) != LayoutMode.PerMonitorIndependent;
+            }
+
+            if (currentlySpanning)
+            {
+                _settings.LayoutMode = LayoutMode.PerMonitorIndependent;
+                SaveSettings();
+                SyncControlsFromSettings();
+                layoutSwitched = true;
+            }
+
+            if (_previewPaths.Count > 0 && _previewPaths.Count < _monitors.Count)
+            {
+                _previewPaths = MonitorSelectionHelper.BuildPerMonitorSelection(
+                    _previewPaths,
+                    _previewPaths[0],
+                    targetMonitorIndex: 0,
+                    _monitors.Count,
+                    GetEligibleLibraryPaths());
+                layoutSwitched = true;
             }
         }
 
-        return result;
+        _isUpdatingSelectionFromCode = true;
+        try
+        {
+            LibraryListBox.SelectedItem = null;
+        }
+        finally
+        {
+            _isUpdatingSelectionFromCode = false;
+        }
+
+        RefreshTargetMonitorPills();
+        MarkActiveAndPreviewTiles();
+        DrawPreviewStage();
+
+        if (layoutSwitched || targetChanged)
+        {
+            await RenderLivePreviewAsync();
+        }
     }
 
     private void RebuildFolderChips()
@@ -472,21 +592,66 @@ public partial class MainWindow : Window
         var activeSet = new HashSet<string>(_settings.LastAppliedPaths, StringComparer.OrdinalIgnoreCase);
         var previewSet = new HashSet<string>(_previewPaths, StringComparer.OrdinalIgnoreCase);
 
+        bool perMonitorActive = _monitors.Count > 1 && _settings.LastAppliedPaths.Count > 0 &&
+            ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, _settings.LastAppliedPaths[0], _monitors.Count) == LayoutMode.PerMonitorIndependent;
+        bool perMonitorPreview = _monitors.Count > 1 && _previewPaths.Count > 0 &&
+            ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, _previewPaths[0], _monitors.Count) == LayoutMode.PerMonitorIndependent;
+
         foreach (WallpaperTileItem tile in _allTiles)
         {
             tile.IsActive = activeSet.Contains(tile.FilePath);
+            tile.ActiveBadgeText = tile.IsActive
+                ? MonitorSelectionHelper.FormatActiveMonitorBadge(tile.FilePath, _settings.LastAppliedPaths, _monitors.Count, perMonitorActive)
+                : "ACTIVE";
+
             tile.IsSelectedForPreview = previewSet.Contains(tile.FilePath);
+
+            if (!tile.IsSelectedForPreview)
+            {
+                tile.PreviewBadgeText = string.Empty;
+            }
+            else if (perMonitorPreview)
+            {
+                var unappliedDisplays = new List<int>();
+                for (int i = 0; i < _monitors.Count; i++)
+                {
+                    string previewAssigned = _previewPaths[i % _previewPaths.Count];
+                    if (!previewAssigned.Equals(tile.FilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    bool alreadyActiveOnThisMonitor = _settings.LastAppliedPaths.Count > 0 &&
+                        _settings.LastAppliedPaths[i % _settings.LastAppliedPaths.Count].Equals(tile.FilePath, StringComparison.OrdinalIgnoreCase);
+                    if (!alreadyActiveOnThisMonitor)
+                    {
+                        unappliedDisplays.Add(i + 1);
+                    }
+                }
+
+                tile.PreviewBadgeText = unappliedDisplays.Count > 0
+                    ? "PREVIEW · D" + string.Join(" & ", unappliedDisplays)
+                    : string.Empty;
+            }
+            else
+            {
+                tile.PreviewBadgeText = !tile.IsActive ? "PREVIEW" : string.Empty;
+            }
         }
 
         if (_settings.LastAppliedPaths.Count > 0)
         {
-            string names = string.Join("  +  ", _settings.LastAppliedPaths.Select(IOPath.GetFileName));
+            string names = (_monitors.Count > 1 && perMonitorActive)
+                ? string.Join("  +  ", _monitors.Select((m, idx) => $"D{m.Index + 1}: {IOPath.GetFileName(_settings.LastAppliedPaths[idx % _settings.LastAppliedPaths.Count])}"))
+                : string.Join("  +  ", _settings.LastAppliedPaths.Select(IOPath.GetFileName));
             string prefix = _videoHostService.IsVideoActive ? "RTX Video Active: " : "Desktop Active: ";
             ActiveWallpaperSummaryText.Text = prefix + names;
         }
         else if (_previewPaths.Count > 0)
         {
-            string names = string.Join("  +  ", _previewPaths.Select(IOPath.GetFileName));
+            string names = (_monitors.Count > 1 && perMonitorPreview)
+                ? string.Join("  +  ", _monitors.Select((m, idx) => $"D{m.Index + 1}: {IOPath.GetFileName(_previewPaths[idx % _previewPaths.Count])}"))
+                : string.Join("  +  ", _previewPaths.Select(IOPath.GetFileName));
             ActiveWallpaperSummaryText.Text = $"Previewing: {names} (click Apply to Desktop)";
         }
         else
@@ -529,7 +694,13 @@ public partial class MainWindow : Window
         }
 
         PreviewEmptyHint.Visibility = Visibility.Collapsed;
-        PreviewSourceLabel.Text = string.Join("  ·  ", _previewPaths.Select(IOPath.GetFileName));
+        LayoutMode effectiveForLabel = ImageRenderService.ResolveEffectiveLayoutMode(
+            _settings.LayoutMode,
+            _previewPaths[0],
+            _monitors.Count);
+        PreviewSourceLabel.Text = (_monitors.Count > 1 && _previewPaths.Count > 1 && effectiveForLabel == LayoutMode.PerMonitorIndependent)
+            ? string.Join("  ·  ", _monitors.Select((m, idx) => $"D{m.Index + 1}: {IOPath.GetFileName(_previewPaths[idx % _previewPaths.Count])}"))
+            : string.Join("  ·  ", _previewPaths.Select(IOPath.GetFileName));
 
         List<string> staticPaths = await Task.Run(() => ResolveStaticImagePathsForRender(_previewPaths), ct);
 
@@ -676,7 +847,15 @@ public partial class MainWindow : Window
             innerGrid.Children.Add(topBadge);
 
             // Video badge if this monitor has a video assigned
-            bool monHasVideo = _previewPaths.Count > 0 && WallpaperItem.IsVideoPath(_previewPaths[idx % _previewPaths.Count]);
+            LayoutMode effectivePreviewMode = _previewPaths.Count > 0
+                ? ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, _previewPaths[0], _monitors.Count)
+                : _settings.LayoutMode;
+            string assignedForMonitor = _previewPaths.Count == 0
+                ? string.Empty
+                : effectivePreviewMode == LayoutMode.PerMonitorIndependent
+                    ? _previewPaths[idx % _previewPaths.Count]
+                    : _previewPaths[0];
+            bool monHasVideo = !string.IsNullOrEmpty(assignedForMonitor) && WallpaperItem.IsVideoPath(assignedForMonitor);
             if (monHasVideo)
             {
                 var vidPill = new Border
@@ -698,6 +877,33 @@ public partial class MainWindow : Window
                 innerGrid.Children.Add(vidPill);
             }
 
+            bool showPerMonitorTarget = _monitors.Count > 1
+                && _settings.LayoutMode is LayoutMode.PerMonitorIndependent or LayoutMode.AutoSmart;
+            bool isTargetMonitor = showPerMonitorTarget && idx == _selectedMonitorIndex;
+
+            if (showPerMonitorTarget)
+            {
+                var targetHint = new Border
+                {
+                    Background = isTargetMonitor
+                        ? (Brush)FindResource("GoldBrightBrush")
+                        : new SolidColorBrush(Color.FromArgb(232, 255, 255, 255)),
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Margin = new Thickness(6),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Child = new TextBlock
+                    {
+                        Text = isTargetMonitor ? "● TARGET · CLICK BELOW" : "Click to edit",
+                        FontSize = 9.5,
+                        FontWeight = isTargetMonitor ? FontWeights.Bold : FontWeights.Medium,
+                        Foreground = isTargetMonitor ? Brushes.White : (Brush)FindResource("TextSecondaryBrush")
+                    }
+                };
+                innerGrid.Children.Add(targetHint);
+            }
+
             // Bottom-right specs pill
             var specBadge = new Border
             {
@@ -716,19 +922,32 @@ public partial class MainWindow : Window
             };
             innerGrid.Children.Add(specBadge);
 
+            Brush frameBorderBrush = isTargetMonitor
+                ? (Brush)FindResource("GoldBrightBrush")
+                : mc.Monitor.IsPrimary
+                    ? (Brush)FindResource("EmeraldPrimaryBrush")
+                    : (Brush)FindResource("ObsidianBorderStrongBrush");
+            double frameThickness = isTargetMonitor ? 2.8 : (mc.Monitor.IsPrimary ? 2 : 1.2);
+
             var frame = new Border
             {
                 Width = w,
                 Height = h,
                 Background = Brushes.White,
-                BorderBrush = mc.Monitor.IsPrimary
-                    ? (Brush)FindResource("EmeraldPrimaryBrush")
-                    : (Brush)FindResource("ObsidianBorderStrongBrush"),
-                BorderThickness = new Thickness(mc.Monitor.IsPrimary ? 2 : 1.2),
+                BorderBrush = frameBorderBrush,
+                BorderThickness = new Thickness(frameThickness),
                 CornerRadius = new CornerRadius(6),
                 ClipToBounds = true,
                 Child = innerGrid
             };
+
+            if (_monitors.Count > 1)
+            {
+                int capturedIdx = idx;
+                frame.Cursor = Cursors.Hand;
+                frame.ToolTip = $"Click to select Display {mc.Monitor.Index + 1} ({mc.Monitor.FriendlyName}) — then click any image or video below";
+                frame.MouseLeftButtonDown += (_, _) => SelectTargetMonitor(capturedIdx, autoSwitchToPerMonitor: true);
+            }
 
             Canvas.SetLeft(frame, x);
             Canvas.SetTop(frame, y);
@@ -797,7 +1016,8 @@ public partial class MainWindow : Window
                     effective,
                     _settings.FitMode,
                     _settings.MuteVideoAudio,
-                    _settings.VideoVolume);
+                    _settings.VideoVolume,
+                    _settings.SolidBackgroundHex);
             }
             else
             {
@@ -830,6 +1050,10 @@ public partial class MainWindow : Window
             }
 
             MarkActiveAndPreviewTiles();
+            if (hasVideo && !string.IsNullOrWhiteSpace(_videoHostService.LastError))
+            {
+                ActiveWallpaperSummaryText.Text = _videoHostService.LastError;
+            }
             ResetCountdown();
             await RenderLivePreviewAsync();
             UpdateCountdownAndTrayUi();
@@ -1070,7 +1294,20 @@ public partial class MainWindow : Window
         else if (LayoutPixelSpanRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.PixelExactSpan;
         else if (LayoutMirrorRadio.IsChecked == true) _settings.LayoutMode = LayoutMode.MirrorDuplicate;
 
+        if (_monitors.Count > 1 && _previewPaths.Count == 1 &&
+            ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, _previewPaths[0], _monitors.Count) == LayoutMode.PerMonitorIndependent)
+        {
+            _previewPaths = MonitorSelectionHelper.BuildPerMonitorSelection(
+                _previewPaths,
+                _previewPaths[0],
+                targetMonitorIndex: 0,
+                _monitors.Count,
+                GetEligibleLibraryPaths());
+        }
+
         SaveSettings();
+        RefreshTargetMonitorPills();
+        MarkActiveAndPreviewTiles();
         DrawPreviewStage();
         SchedulePreviewAndLiveReapply();
     }
@@ -1248,8 +1485,31 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void SwapMonitorsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_monitors.Count < 2 || _previewPaths.Count < 2)
+        {
+            return;
+        }
+
+        _previewPaths = MonitorSelectionHelper.SwapMonitors(_previewPaths, _monitors.Count);
+        MarkActiveAndPreviewTiles();
+        await RenderLivePreviewAsync();
+        UpdateCountdownAndTrayUi();
+
+        if (_settings.LastAppliedPaths.Count > 0)
+        {
+            await ApplySelectionToDesktopAsync(_previewPaths);
+        }
+    }
+
     private async void LibraryListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_isUpdatingSelectionFromCode)
+        {
+            return;
+        }
+
         if (LibraryListBox.SelectedItem is WallpaperTileItem tile)
         {
             _previewPaths = BuildSelectionForSinglePick(tile.FilePath);
@@ -1265,6 +1525,80 @@ public partial class MainWindow : Window
         {
             await ApplySelectionToDesktopAsync(BuildSelectionForSinglePick(tile.FilePath));
         }
+    }
+
+    private void TileBorder_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (sender is not Border { ContextMenu: ContextMenu menu, DataContext: WallpaperTileItem tile })
+        {
+            return;
+        }
+
+        menu.Items.Clear();
+
+        if (_monitors.Count > 1)
+        {
+            for (int i = 0; i < _monitors.Count; i++)
+            {
+                MonitorInfo mon = _monitors[i];
+                int capturedIdx = i;
+                var perMonItem = new MenuItem { Header = $"Set on Display {mon.Index + 1} · {mon.FriendlyName}" };
+                perMonItem.Click += async (_, _) =>
+                {
+                    LayoutMode resolved = ImageRenderService.ResolveEffectiveLayoutMode(_settings.LayoutMode, tile.FilePath, _monitors.Count);
+                    if (_settings.LayoutMode != LayoutMode.PerMonitorIndependent && resolved != LayoutMode.PerMonitorIndependent)
+                    {
+                        _settings.LayoutMode = LayoutMode.PerMonitorIndependent;
+                        SaveSettings();
+                        SyncControlsFromSettings();
+                    }
+                    else if (_settings.LayoutMode is LayoutMode.SmartPhysicalSpan or LayoutMode.PixelExactSpan or LayoutMode.MirrorDuplicate)
+                    {
+                        _settings.LayoutMode = LayoutMode.PerMonitorIndependent;
+                        SaveSettings();
+                        SyncControlsFromSettings();
+                    }
+
+                    _selectedMonitorIndex = capturedIdx;
+                    RefreshTargetMonitorPills();
+                    await ApplySelectionToDesktopAsync(BuildSelectionForSinglePick(tile.FilePath, capturedIdx));
+                };
+                menu.Items.Add(perMonItem);
+            }
+
+            var allDisplaysItem = new MenuItem { Header = "Set on All Displays" };
+            allDisplaysItem.Click += async (_, _) =>
+            {
+                if (_settings.LayoutMode is LayoutMode.SmartPhysicalSpan or LayoutMode.PixelExactSpan)
+                {
+                    _settings.LayoutMode = LayoutMode.PerMonitorIndependent;
+                    SaveSettings();
+                    SyncControlsFromSettings();
+                }
+
+                await ApplySelectionToDesktopAsync(MonitorSelectionHelper.BuildAllMonitorsSelection(tile.FilePath, _monitors.Count));
+            };
+            menu.Items.Add(allDisplaysItem);
+            menu.Items.Add(new Separator());
+        }
+
+        var applyItem = new MenuItem { Header = "Apply to Desktop Now" };
+        applyItem.Click += TileContextApply_Click;
+        menu.Items.Add(applyItem);
+
+        var favItem = new MenuItem { Header = tile.IsFavorite ? "Remove from Favorites" : "Toggle Favorite" };
+        favItem.Click += TileContextFavorite_Click;
+        menu.Items.Add(favItem);
+
+        var excludeItem = new MenuItem { Header = "Exclude from Rotation" };
+        excludeItem.Click += TileContextExclude_Click;
+        menu.Items.Add(excludeItem);
+
+        menu.Items.Add(new Separator());
+
+        var revealItem = new MenuItem { Header = "Show in Explorer" };
+        revealItem.Click += TileContextReveal_Click;
+        menu.Items.Add(revealItem);
     }
 
     private void TileFavoriteButton_Click(object sender, RoutedEventArgs e)
